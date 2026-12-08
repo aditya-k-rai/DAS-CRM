@@ -939,7 +939,7 @@ export class AuthService {
     let user = await this.prisma.user.findFirst({
       where: { email: emailLower },
       include: {
-        organization: true,
+        organization: { include: { subscription: true } },
         role: true,
       },
     });
@@ -977,7 +977,7 @@ export class AuthService {
           roleId: isCompanyAdmin ? adminRole?.id ?? null : null, // Non-admin goes directly to UNASSIGNED
         },
         include: {
-          organization: true,
+          organization: { include: { subscription: true } },
           role: true,
         },
       });
@@ -1006,6 +1006,7 @@ export class AuthService {
           message: 'Your role is not assigned. Contact Admin or Manager.',
         },
         organization: user.organization || organization,
+        subscriptionSummary: this.buildSubscriptionSummary(organization || user.organization, (organization || user.organization)?.subscription),
         ...tokens,
       };
     }
@@ -1017,6 +1018,7 @@ export class AuthService {
     return {
       user: this.sanitizeUser(user),
       organization: user.organization || organization,
+      subscriptionSummary: this.buildSubscriptionSummary(organization || user.organization, (organization || user.organization)?.subscription),
       ...tokens,
     };
   }
@@ -1214,7 +1216,8 @@ export class AuthService {
           roleNotAssigned: true,
           message: 'Your role is not assigned. Contact Admin or Manager.',
         },
-        organization: user.organization,
+        organization: { ...selectedOrg, subscription },
+        subscriptionSummary: this.buildSubscriptionSummary(selectedOrg, subscription),
         role: null,
         hasAssignedRole: false,
         roleNotAssigned: true,
@@ -1298,12 +1301,38 @@ export class AuthService {
         hasAssignedRole: true,
         roleNotAssigned: false,
       },
-      organization: user.organization,
+      organization: { ...selectedOrg, subscription },
+      subscriptionSummary: this.buildSubscriptionSummary(selectedOrg, subscription),
       hasAssignedRole: true,
       roleNotAssigned: false,
       isCompanyVerified: true,
       verificationStatus: 'APPROVED',
       ...tokens,
+    };
+  }
+
+  private buildSubscriptionSummary(org: any, sub: any, regKeyExpiresAt?: Date | null) {
+    const settings = (org?.settings as any) || {};
+    const rawSettingsExp = settings.expiryDate
+      ? new Date(String(settings.expiryDate).includes('T') ? settings.expiryDate : `${settings.expiryDate}T23:59:59.999Z`)
+      : null;
+    const effectiveExpiry = sub?.expiresAt || sub?.trialExpiresAt || regKeyExpiresAt || rawSettingsExp;
+    const expiryTime = effectiveExpiry ? new Date(effectiveExpiry).getTime() : null;
+    const nowMs = Date.now();
+    const isExpired = expiryTime ? expiryTime < nowMs : false;
+    const trialDaysLeft = expiryTime
+      ? Math.max(0, Math.ceil((expiryTime - nowMs) / (1000 * 60 * 60 * 24)))
+      : (settings.requestedValidityDays || 30);
+
+    return {
+      planTier: sub?.planTier || settings.requestedPlan || 'FREE_TRIAL',
+      memberLimit: sub?.memberLimit ?? 6,
+      expiryDate: effectiveExpiry ? new Date(effectiveExpiry).toISOString().split('T')[0] : null,
+      expiresAt: effectiveExpiry ? new Date(effectiveExpiry).toISOString() : null,
+      trialDaysLeft,
+      validityDays: trialDaysLeft,
+      isExpired,
+      isActive: org?.isActive !== false && !isExpired && (sub ? (sub.isActive || sub.isTrialActive) : true),
     };
   }
 
@@ -1327,18 +1356,41 @@ export class AuthService {
     });
 
     const regKeys = await this.prisma.companyRegistrationKey.findMany();
-    const keyMap = new Map(regKeys.map((k) => [k.usedByOrganizationId, k.key]));
+    const keyMap = new Map<string, string>();
+    const keyRecordMap = new Map<string, any>();
+    for (const k of regKeys) {
+      if (k.usedByOrganizationId) {
+        keyMap.set(k.usedByOrganizationId, k.key);
+        keyRecordMap.set(k.usedByOrganizationId, k);
+      }
+      keyMap.set(k.id, k.key);
+      keyRecordMap.set(k.id, k);
+      keyRecordMap.set(k.key, k);
+    }
 
     return orgs.map((org) => {
       const totalLeads = org._count.leads;
       const activeUsers = org.users.filter((u) => u.isActive).length;
-      const effectiveExpiry = org.subscription?.expiresAt || org.subscription?.trialExpiresAt;
+      const settings = (org.settings as any) || {};
+      const matchedKeyRec =
+        keyRecordMap.get(org.id) ||
+        keyRecordMap.get(org.registrationKeyId || '') ||
+        keyRecordMap.get(settings.registrationKey || '');
+
+      const rawSettingsExp = settings.expiryDate
+        ? new Date(String(settings.expiryDate).includes('T') ? settings.expiryDate : `${settings.expiryDate}T23:59:59.999Z`)
+        : null;
+      const effectiveExpiry =
+        org.subscription?.expiresAt ||
+        org.subscription?.trialExpiresAt ||
+        matchedKeyRec?.expiresAt ||
+        rawSettingsExp;
+
       const isExpired = effectiveExpiry ? new Date(effectiveExpiry) < new Date() : false;
       const trialDaysLeft = effectiveExpiry
         ? Math.max(0, Math.ceil((new Date(effectiveExpiry).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
-        : 30;
+        : (settings.requestedValidityDays || 30);
 
-      const settings = (org.settings as any) || {};
       const regKey = keyMap.get(org.id) || org.registrationKeyId || settings.registrationKey || 'N/A';
 
       return {
@@ -1357,11 +1409,11 @@ export class AuthService {
         companyType: org.companyType || settings.companyType || null,
         sector: org.sector || settings.sector || null,
         accountType: settings.accountType || (org.subscription?.isTrialActive ? 'TRIAL' : 'BUY_REQUEST'),
-        validityDays: settings.requestedValidityDays || (org.subscription?.trialExpiresAt ? 15 : 30),
+        validityDays: trialDaysLeft,
         couponCode: settings.couponCode || null,
         registeredAt: settings.registeredAt || org.createdAt,
         settings: org.settings,
-        isActive: org.isActive !== false,
+        isActive: org.isActive !== false && !isExpired,
         registrationKey: regKey,
         createdAt: org.createdAt,
         plan: org.subscription?.planTier ?? 'FREE_TRIAL',
@@ -1371,7 +1423,7 @@ export class AuthService {
         totalLeads,
         convertedLeads: 0,
         conversionRate: 0,
-        expiryDate: effectiveExpiry ? effectiveExpiry.toISOString().split('T')[0] : '2026-12-31',
+        expiryDate: effectiveExpiry ? new Date(effectiveExpiry).toISOString().split('T')[0] : '2026-12-31',
         isExpired,
         trialDaysLeft,
         subscription: org.subscription,
@@ -1537,41 +1589,13 @@ export class AuthService {
     };
   }
 
-  async updateCompanyExpiry(companyId: string, expiryDate: string) {
-    let org = await this.prisma.organization.findUnique({
-      where: { id: companyId },
-    });
-
-    if (!org) {
-      org = await this.prisma.organization.findFirst({
-        where: {
-          OR: [
-            { slug: companyId },
-            { name: { contains: companyId, mode: 'insensitive' } },
-            { adminEmail: { contains: companyId, mode: 'insensitive' } },
-            { registrationKeyId: companyId },
-          ],
-        },
-      });
-    }
-
-    if (!org) {
-      org = await this.prisma.organization.findFirst({
-        where: {
-          OR: [
-            { adminEmail: { contains: 'adorable', mode: 'insensitive' } },
-            { name: { contains: 'Adorable', mode: 'insensitive' } },
-          ],
-        },
-      });
-    }
-
-    if (!org) {
-      org = await this.prisma.organization.findFirst();
-    }
-
-    if (!org) {
-      throw new BadRequestException('Organization not found in database');
+  async updateCompanyExpiry(
+    companyId: string,
+    expiryDate: string,
+    opts?: { registrationKey?: string; companyName?: string; reason?: string },
+  ) {
+    if (!expiryDate) {
+      throw new BadRequestException('expiryDate is required');
     }
 
     const parsedDate = new Date(expiryDate.includes('T') ? expiryDate : `${expiryDate}T23:59:59.999Z`);
@@ -1582,15 +1606,78 @@ export class AuthService {
     const now = new Date();
     const isStillActive = parsedDate > now;
     const diffDays = Math.max(0, Math.ceil((parsedDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+    const cleanKeyOpt = opts?.registrationKey ? opts.registrationKey.trim().toUpperCase() : '';
 
-    // Upsert subscription
+    let org = await this.prisma.organization.findUnique({
+      where: { id: companyId },
+      include: { subscription: true },
+    });
+
+    if (!org) {
+      const lookupTerms = [
+        { slug: companyId },
+        { name: { equals: companyId, mode: 'insensitive' as const } },
+        { adminEmail: { equals: companyId, mode: 'insensitive' as const } },
+        { registrationKeyId: companyId },
+        ...(opts?.companyName ? [{ name: { equals: opts.companyName.trim(), mode: 'insensitive' as const } }] : []),
+        ...(cleanKeyOpt ? [{ registrationKeyId: cleanKeyOpt }] : []),
+      ];
+      org = await this.prisma.organization.findFirst({
+        where: { OR: lookupTerms },
+        include: { subscription: true },
+      });
+    }
+
+    // Check CompanyRegistrationKey table if org still not found
+    let matchedRegKeyRecord: any = null;
+    if (!org) {
+      const keySearchTerms: any[] = [{ id: companyId }, { key: companyId.toUpperCase() }];
+      if (cleanKeyOpt) keySearchTerms.push({ key: cleanKeyOpt });
+      matchedRegKeyRecord = await this.prisma.companyRegistrationKey.findFirst({
+        where: { OR: keySearchTerms },
+      });
+      if (matchedRegKeyRecord?.usedByOrganizationId) {
+        org = await this.prisma.organization.findUnique({
+          where: { id: matchedRegKeyRecord.usedByOrganizationId },
+          include: { subscription: true },
+        });
+      }
+    }
+
+    // If extending an unlinked registration key, update the key record directly
+    if (!org && matchedRegKeyRecord) {
+      await this.prisma.companyRegistrationKey.update({
+        where: { id: matchedRegKeyRecord.id },
+        data: {
+          expiresAt: parsedDate,
+          validityDays: diffDays,
+          status: isStillActive ? KeyStatus.ACTIVE : KeyStatus.EXPIRED,
+        },
+      });
+      this.invalidatePublicCompaniesCache();
+      return {
+        companyId: matchedRegKeyRecord.id,
+        registrationKey: matchedRegKeyRecord.key,
+        expiryDate: parsedDate.toISOString().split('T')[0],
+        isExpired: !isStillActive,
+        validityDays: diffDays,
+        trialDaysLeft: diffDays,
+        message: `Key ${matchedRegKeyRecord.key} validity extended to ${parsedDate.toISOString().split('T')[0]} (${diffDays} days remaining)`,
+      };
+    }
+
+    if (!org) {
+      throw new BadRequestException(`Organization or key "${companyId}" not found in database`);
+    }
+
+    // Upsert subscription (preserve existing planTier & memberLimit!)
     await this.prisma.subscription.upsert({
       where: { organizationId: org.id },
       update: {
         expiresAt: parsedDate,
         trialExpiresAt: parsedDate,
         isActive: isStillActive,
-        isTrialActive: isStillActive,
+        isTrialActive: org.subscription?.planTier === PlanTier.FREE_TRIAL ? isStillActive : (org.subscription?.isTrialActive ?? false),
       },
       create: {
         organizationId: org.id,
@@ -1613,19 +1700,26 @@ export class AuthService {
           ...currentSettings,
           requestedValidityDays: diffDays,
           expiryDate: parsedDate.toISOString().split('T')[0],
+          expiryExtendedAt: new Date().toISOString(),
+          ...(opts?.reason ? { expiryExtensionReason: opts.reason } : {}),
         },
       },
     });
 
-    // Update company registration key if exists
+    // Update ALL linked company registration keys (never fall back to a hardcoded key)
     try {
+      const keyConditions: any[] = [{ usedByOrganizationId: org.id }];
+      if (org.registrationKeyId) {
+        keyConditions.push({ id: org.registrationKeyId }, { key: org.registrationKeyId });
+      }
+      if (currentSettings.registrationKey) {
+        keyConditions.push({ key: String(currentSettings.registrationKey).trim().toUpperCase() });
+      }
+      if (cleanKeyOpt) {
+        keyConditions.push({ key: cleanKeyOpt });
+      }
       await this.prisma.companyRegistrationKey.updateMany({
-        where: {
-          OR: [
-            { usedByOrganizationId: org.id },
-            { key: currentSettings.registrationKey || 'ADOR-EC-7187' },
-          ],
-        },
+        where: { OR: keyConditions },
         data: {
           expiresAt: parsedDate,
           validityDays: diffDays,
@@ -1634,7 +1728,7 @@ export class AuthService {
       });
     } catch (_) {}
 
-    // Update user invite keys
+    // Update user invite keys for this org
     try {
       await this.prisma.userInviteKey.updateMany({
         where: { organizationId: org.id },
@@ -1646,34 +1740,31 @@ export class AuthService {
       });
     } catch (_) {}
 
+    this.invalidatePublicCompaniesCache();
+
     return {
+      success: true,
       companyId: org.id,
       expiryDate: parsedDate.toISOString().split('T')[0],
       isExpired: !isStillActive,
+      isActive: isStillActive,
       validityDays: diffDays,
       trialDaysLeft: diffDays,
-      message: `Company ${org.name} plan expiry date successfully extended to ${parsedDate.toISOString().split('T')[0]} (${diffDays} days remaining)`,
+      message: `Company ${org.name} plan & key validity extended to ${parsedDate.toISOString().split('T')[0]} (${diffDays} days remaining)`,
     };
   }
 
   async updateCompanyDetails(companyId: string, body: any) {
     let org = await this.prisma.organization.findUnique({
       where: { id: companyId },
+      include: { subscription: true },
     });
 
-    if (!org) {
+    if (!org && body.name) {
       org = await this.prisma.organization.findFirst({
-        where: {
-          OR: [
-            { name: { contains: body.name || '', mode: 'insensitive' } },
-            { adminEmail: { contains: 'adorable', mode: 'insensitive' } },
-          ],
-        },
+        where: { name: { equals: body.name.trim(), mode: 'insensitive' } },
+        include: { subscription: true },
       });
-    }
-
-    if (!org) {
-      org = await this.prisma.organization.findFirst();
     }
 
     if (!org) {
@@ -1681,8 +1772,9 @@ export class AuthService {
     }
 
     const targetOrgId = org.id;
+    const existingSub = org.subscription;
 
-    let planTierEnum: PlanTier = PlanTier.FREE_TRIAL;
+    let planTierEnum: PlanTier = existingSub?.planTier || PlanTier.BUSINESS;
     const rawPlan = (body.plan || body.planTier || '').toUpperCase();
     if (rawPlan === 'GROW' || rawPlan === 'GROWTH') planTierEnum = PlanTier.GROW;
     else if (rawPlan === 'STARTER') planTierEnum = PlanTier.STARTER;
@@ -1693,33 +1785,51 @@ export class AuthService {
     else if (rawPlan === 'ENTERPRISE') planTierEnum = PlanTier.ENTERPRISE;
     else if (rawPlan === 'FREE_TRIAL' || rawPlan === 'TRIAL') planTierEnum = PlanTier.FREE_TRIAL;
 
+    let parsedExpiry: Date | undefined = undefined;
+    if (body.expiryDate) {
+      const d = new Date(body.expiryDate.includes('T') ? body.expiryDate : `${body.expiryDate}T23:59:59.999Z`);
+      if (!isNaN(d.getTime())) {
+        parsedExpiry = d;
+      }
+    }
+
+    const now = new Date();
+    const expiryStillActive = parsedExpiry ? parsedExpiry > now : undefined;
+    const diffDays = parsedExpiry
+      ? Math.max(0, Math.ceil((parsedExpiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
+      : undefined;
+
     const currentSettings = (org.settings as any) || {};
     const updatedSettings = {
       ...currentSettings,
       emailConfig: body.emailConfig !== undefined ? body.emailConfig : currentSettings.emailConfig,
       whatsAppConfig: body.whatsAppConfig !== undefined ? body.whatsAppConfig : currentSettings.whatsAppConfig,
       aiConfig: body.aiConfig !== undefined ? body.aiConfig : currentSettings.aiConfig,
+      ...(parsedExpiry ? { expiryDate: parsedExpiry.toISOString().split('T')[0], requestedValidityDays: diffDays } : {}),
     };
+
+    const nextOrgActive =
+      body.isActive !== undefined
+        ? Boolean(body.isActive)
+        : (expiryStillActive !== undefined ? expiryStillActive : org.isActive);
 
     const updatedOrg = await this.prisma.organization.update({
       where: { id: targetOrgId },
       data: {
         name: body.name || org.name,
-        isActive: body.isActive !== undefined ? Boolean(body.isActive) : org.isActive,
+        isActive: nextOrgActive,
         settings: updatedSettings,
       },
     });
 
-    let parsedExpiry: Date | undefined = undefined;
-    if (body.expiryDate) {
-      const d = new Date(body.expiryDate.includes('T') ? body.expiryDate : `${body.expiryDate}T23:59:59`);
-      if (!isNaN(d.getTime())) {
-        parsedExpiry = d;
-      }
-    }
+    const memberLimit =
+      body.seatsAllocated !== undefined
+        ? Number(body.seatsAllocated)
+        : body.memberLimit !== undefined
+          ? Number(body.memberLimit)
+          : (existingSub?.memberLimit ?? 18);
 
-    const memberLimit = body.seatsAllocated !== undefined ? Number(body.seatsAllocated) : (body.memberLimit !== undefined ? Number(body.memberLimit) : 6);
-    const isTrial = planTierEnum === PlanTier.FREE_TRIAL;
+    const isTrial = rawPlan ? planTierEnum === PlanTier.FREE_TRIAL : (existingSub?.isTrialActive ?? false);
 
     await this.prisma.subscription.upsert({
       where: { organizationId: targetOrgId },
@@ -1730,7 +1840,7 @@ export class AuthService {
         isTrialActive: isTrial,
         trialExpiresAt: isTrial ? (parsedExpiry || new Date(Date.now() + 30 * 86400000)) : undefined,
         expiresAt: parsedExpiry || new Date(Date.now() + 30 * 86400000),
-        isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
+        isActive: nextOrgActive,
         emailMarketingEnabled: body.emailConfig?.enabled ?? true,
         emailMonthlyQuota: body.emailConfig?.monthlyLimit ?? 5000,
         whatsAppEnabled: body.whatsAppConfig?.enabled ?? true,
@@ -1738,19 +1848,53 @@ export class AuthService {
         aiEnabled: body.aiConfig?.enabled ?? true,
       },
       update: {
-        planTier: planTierEnum,
-        memberLimit,
-        isTrialActive: isTrial,
-        trialExpiresAt: isTrial ? (parsedExpiry || undefined) : undefined,
-        expiresAt: parsedExpiry || undefined,
-        isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
-        emailMarketingEnabled: body.emailConfig?.enabled ?? true,
-        emailMonthlyQuota: body.emailConfig?.monthlyLimit ?? 5000,
-        whatsAppEnabled: body.whatsAppConfig?.enabled ?? true,
-        whatsAppCreditAllocated: body.whatsAppConfig?.monthlyLimit ?? 20000,
-        aiEnabled: body.aiConfig?.enabled ?? true,
+        ...(rawPlan ? { planTier: planTierEnum, isTrialActive: isTrial } : {}),
+        ...(body.seatsAllocated !== undefined || body.memberLimit !== undefined ? { memberLimit } : {}),
+        ...(parsedExpiry ? { expiresAt: parsedExpiry, trialExpiresAt: parsedExpiry } : {}),
+        isActive: nextOrgActive,
+        ...(body.emailConfig !== undefined
+          ? {
+              emailMarketingEnabled: Boolean(body.emailConfig?.enabled),
+              ...(body.emailConfig?.monthlyLimit !== undefined ? { emailMonthlyQuota: Number(body.emailConfig.monthlyLimit) } : {}),
+            }
+          : {}),
+        ...(body.whatsAppConfig !== undefined
+          ? {
+              whatsAppEnabled: Boolean(body.whatsAppConfig?.enabled),
+              ...(body.whatsAppConfig?.monthlyLimit !== undefined ? { whatsAppCreditAllocated: Number(body.whatsAppConfig.monthlyLimit) } : {}),
+            }
+          : {}),
+        ...(body.aiConfig !== undefined ? { aiEnabled: Boolean(body.aiConfig?.enabled) } : {}),
       },
     });
+
+    if (parsedExpiry) {
+      try {
+        const keyConditions: any[] = [{ usedByOrganizationId: targetOrgId }];
+        if (org.registrationKeyId) {
+          keyConditions.push({ id: org.registrationKeyId }, { key: org.registrationKeyId });
+        }
+        if (currentSettings.registrationKey) {
+          keyConditions.push({ key: String(currentSettings.registrationKey).trim().toUpperCase() });
+        }
+        await this.prisma.companyRegistrationKey.updateMany({
+          where: { OR: keyConditions },
+          data: {
+            expiresAt: parsedExpiry,
+            validityDays: diffDays,
+            status: expiryStillActive ? KeyStatus.ACTIVE : KeyStatus.EXPIRED,
+          },
+        });
+        await this.prisma.userInviteKey.updateMany({
+          where: { organizationId: targetOrgId },
+          data: {
+            expiresAt: parsedExpiry,
+            validityDays: diffDays,
+            status: expiryStillActive ? KeyStatus.ACTIVE : KeyStatus.EXPIRED,
+          },
+        });
+      } catch (_) {}
+    }
 
     this.invalidatePublicCompaniesCache();
 

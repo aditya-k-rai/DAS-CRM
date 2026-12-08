@@ -119,6 +119,18 @@ export class AuthController {
   me(@CurrentUser() user: any) {
     const { passwordHash, mfaSecret, ...safe } = user;
     const isUnassigned = !user.roleId || !user.role || user.role.name === 'UNASSIGNED';
+    const sub = user.organization?.subscription;
+    const orgSettings = (user.organization?.settings as any) || {};
+    const rawExpiry =
+      sub?.expiresAt ||
+      sub?.trialExpiresAt ||
+      (orgSettings.expiryDate
+        ? new Date(orgSettings.expiryDate.includes('T') ? orgSettings.expiryDate : `${orgSettings.expiryDate}T23:59:59.999Z`)
+        : null);
+    const expiryTime = rawExpiry ? new Date(rawExpiry).getTime() : null;
+    const nowMs = Date.now();
+    const trialDaysLeft = expiryTime ? Math.max(0, Math.ceil((expiryTime - nowMs) / (1000 * 60 * 60 * 24))) : 30;
+    const isExpired = expiryTime ? expiryTime < nowMs : false;
     return {
       ...safe,
       name: `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.name || user.email,
@@ -127,6 +139,16 @@ export class AuthController {
       roleNotAssigned: isUnassigned,
       companyId: user.organizationId,
       companyName: user.organization?.name,
+      subscriptionSummary: {
+        planTier: sub?.planTier || orgSettings.requestedPlan || 'BUSINESS',
+        memberLimit: sub?.memberLimit ?? 18,
+        expiryDate: rawExpiry ? new Date(rawExpiry).toISOString().split('T')[0] : null,
+        expiresAt: rawExpiry ? new Date(rawExpiry).toISOString() : null,
+        trialDaysLeft,
+        validityDays: trialDaysLeft,
+        isExpired,
+        isActive: sub ? sub.isActive && !isExpired : !isExpired,
+      },
     };
   }
 
@@ -438,9 +460,9 @@ export class AuthController {
   @ApiOperation({ summary: '[Super Admin] Update custom subscription expiry date for a company' })
   updateCompanyExpiry(
     @Param('id') id: string,
-    @Body('expiryDate') expiryDate: string,
+    @Body() body: { expiryDate: string; registrationKey?: string; companyName?: string; reason?: string },
   ) {
-    return this.authService.updateCompanyExpiry(id, expiryDate);
+    return this.authService.updateCompanyExpiry(id, body.expiryDate, body);
   }
 
   @Patch('super-admin/companies/:id/approve')
@@ -537,6 +559,17 @@ export class AuthController {
   @ApiOperation({ summary: '[Super Admin] Revoke/block a company key' })
   revokeCompanyKey(@Param('keyId') keyId: string) {
     return this.companyKeyService.revokeCompanyKey(keyId);
+  }
+
+  @Patch('super-admin/keys/company/:keyId/expiry')
+  @ApiOperation({ summary: '[Super Admin] Extend expiry date of a company registration key' })
+  async extendCompanyKeyExpiry(
+    @Param('keyId') keyId: string,
+    @Body('expiryDate') expiryDate: string,
+  ) {
+    const res = await this.companyKeyService.extendCompanyKeyExpiry(keyId, expiryDate);
+    this.authService.invalidatePublicCompaniesCache();
+    return res;
   }
 
   @Patch('super-admin/keys/user/:keyId/revoke')

@@ -38,7 +38,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       where: { id: payload.sub },
       include: {
         role: { include: { permissions: { include: { permission: true } } } },
-        organization: true,
+        organization: { include: { subscription: true } },
         team: true,
       },
     });

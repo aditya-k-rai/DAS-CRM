@@ -530,13 +530,14 @@ export function LoginGateway() {
       if (res.ok && data.accessToken) {
         const compName = data.organization?.name || data.user?.organization?.name || publicCompanies.find(c => c.id === selectedCompanyId)?.name || 'Adorable Trading';
         const compId = data.organization?.id || data.user?.organization?.id || selectedCompanyId || 'cmuev7n3o000mikew7je1tdiw';
+        const resolvedPlan = (data.subscriptionSummary?.planTier || data.organization?.subscription?.planTier || data.organization?.settings?.requestedPlan || 'BUSINESS') as any;
         const subData: CompanySubscription = {
           id: compId,
           companyName: compName,
-          planType: (data.organization?.subscription?.planTier || data.organization?.settings?.requestedPlan || 'BUSINESS') as any,
-          trialDaysLeft: data.organization?.settings?.requestedValidityDays || 15,
-          isExpired: false,
-          userSeatsAllocated: 18,
+          planType: resolvedPlan,
+          trialDaysLeft: data.subscriptionSummary?.trialDaysLeft ?? data.organization?.settings?.requestedValidityDays ?? 15,
+          isExpired: data.subscriptionSummary?.isExpired ?? false,
+          userSeatsAllocated: data.subscriptionSummary?.memberLimit ?? data.organization?.subscription?.memberLimit ?? 18,
           userSeatsUsed: 1,
           hasTeamLeaders: true,
           features: {

@@ -734,18 +734,24 @@ export default function LoginScreen({ onLoginSuccess }: LoginScreenProps) {
           data.user?.organization?.id ||
           selectedCompanyId;
 
+        const resolvedPlan = (data.subscriptionSummary?.planTier ||
+          data.organization?.subscription?.planTier ||
+          data.organization?.settings?.requestedPlan ||
+          'BUSINESS') as any;
+
         const subData: CompanySubscription = {
           id: compId,
           companyName: compName,
-          planType: (data.organization?.subscription?.planTier ||
-            data.organization?.settings?.requestedPlan ||
-            'BUSINESS') as any,
+          planType: resolvedPlan,
           trialDaysLeft:
-            data.organization?.settings?.requestedValidityDays || 15,
-          isExpired: false,
-          userSeatsAllocated: getPlanSeatQuota(
-            data.organization?.subscription?.planTier || 'BUSINESS',
-          ),
+            data.subscriptionSummary?.trialDaysLeft ??
+            data.organization?.settings?.requestedValidityDays ??
+            15,
+          isExpired: data.subscriptionSummary?.isExpired ?? false,
+          userSeatsAllocated:
+            data.subscriptionSummary?.memberLimit ??
+            data.organization?.subscription?.memberLimit ??
+            getPlanSeatQuota(resolvedPlan),
           userSeatsUsed: 1,
           hasTeamLeaders: true,
           features: {

@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { offlineSyncEngine } from '../services/offlineSyncEngine';
+import { fetchWithFailover } from '../config/api';
 
 // ─── Types (identical to web AuthContext) ───────────────────────────────────
 
@@ -402,6 +403,7 @@ const STORAGE_KEYS = {
   user: 'das_crm_user',
   token: 'das_crm_token',
   role: 'das_crm_active_role',
+  subscription: '@das_crm_subscription',
   leadsColOrder: 'das_crm_leads_col_order',
   leadsColNames: 'das_crm_leads_col_names',
   leadsColWidths: 'das_crm_leads_col_widths',
@@ -480,6 +482,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         AsyncStorage.getItem(STORAGE_KEYS.user),
         AsyncStorage.getItem(STORAGE_KEYS.token),
         AsyncStorage.getItem(STORAGE_KEYS.role),
+        AsyncStorage.getItem(STORAGE_KEYS.subscription),
       ]);
 
       const results = await Promise.race([storagePromise, timeoutPromise]);
@@ -488,7 +491,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         return;
       }
 
-      const [userStr, tokenStr, roleStr] = results;
+      const [userStr, tokenStr, roleStr, subStr] = results;
 
       let user: UserProfile = DEMO_USERS.ADMIN;
 
@@ -533,9 +536,28 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         return;
       }
 
+      let restoredSub: CompanySubscription = {
+        ...MOCK_COMPANY_SUB,
+        companyName: user.companyName || MOCK_COMPANY_SUB.companyName,
+      };
+      if (subStr) {
+        try {
+          const parsedSub = JSON.parse(subStr) as Partial<CompanySubscription>;
+          if (parsedSub && typeof parsedSub === 'object') {
+            restoredSub = {
+              ...restoredSub,
+              ...parsedSub,
+            };
+          }
+        } catch {
+          // Ignore malformed persisted subscription
+        }
+      }
+
       set({
         currentUser: user,
         token: restoredToken,
+        subscription: restoredSub,
         isOfflineSession: false, // Real JWT: session is verified, not an offline session
         isHydrated: true,
       });
@@ -544,6 +566,30 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         offlineSyncEngine.checkNetworkStatus(true).then((online) => {
           if (online) offlineSyncEngine.flushQueue().catch(() => {});
         }).catch(() => {});
+
+        // Refresh live subscription/validity status from backend in background
+        fetchWithFailover('/auth/me', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${restoredToken}` },
+        }, 6000)
+          .then(async (res) => {
+            if (!res.ok) return;
+            const meData = await res.json();
+            const summary = meData?.subscriptionSummary;
+            if (!summary) return;
+            const planTier = (summary.planTier || get().subscription.planType || 'FREE_TRIAL') as PlanType;
+            const updatedSub: CompanySubscription = {
+              ...get().subscription,
+              companyName: meData?.organization?.name || get().subscription.companyName,
+              planType: planTier,
+              trialDaysLeft: typeof summary.trialDaysLeft === 'number' ? summary.trialDaysLeft : get().subscription.trialDaysLeft,
+              isExpired: typeof summary.isExpired === 'boolean' ? summary.isExpired : get().subscription.isExpired,
+              userSeatsAllocated: typeof summary.memberLimit === 'number' ? summary.memberLimit : getPlanSeatQuota(planTier),
+            };
+            set({ subscription: updatedSub });
+            await AsyncStorage.setItem(STORAGE_KEYS.subscription, JSON.stringify(updatedSub)).catch(() => {});
+          })
+          .catch(() => {});
       }
     } catch {
       set({ isHydrated: true });
@@ -617,6 +663,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       AsyncStorage.setItem(STORAGE_KEYS.user, JSON.stringify(normalizedUser)),
       AsyncStorage.setItem(STORAGE_KEYS.token, token),
       AsyncStorage.setItem(STORAGE_KEYS.role, normalizedUser.role),
+      AsyncStorage.setItem(STORAGE_KEYS.subscription, JSON.stringify(resolvedSub)),
     ]);
     offlineSyncEngine.setAuthToken(token);
     offlineSyncEngine.checkNetworkStatus(true).then((online) => {
@@ -630,6 +677,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       token: null,
       isOfflineSession: false,
       currentUser: DEMO_USERS.ADMIN,
+      subscription: MOCK_COMPANY_SUB,
       roleTransitionLock: null,
       isLocked: false,
     });
@@ -637,6 +685,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       AsyncStorage.removeItem(STORAGE_KEYS.user),
       AsyncStorage.removeItem(STORAGE_KEYS.token),
       AsyncStorage.removeItem(STORAGE_KEYS.role),
+      AsyncStorage.removeItem(STORAGE_KEYS.subscription),
       AsyncStorage.removeItem(STORAGE_KEYS.leadsColOrder),
       AsyncStorage.removeItem(STORAGE_KEYS.leadsColNames),
       AsyncStorage.removeItem(STORAGE_KEYS.leadsColWidths),

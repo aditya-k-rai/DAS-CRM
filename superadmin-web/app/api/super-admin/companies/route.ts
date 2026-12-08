@@ -10,7 +10,7 @@ export async function GET(req: Request) {
     if (authHeader) headers['Authorization'] = authHeader;
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     const res = await fetch(`${backendUrl}/auth/super-admin/companies`, {
       headers,

@@ -459,6 +459,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentUser?.companyName, currentUser?.companyId]);
 
+  // Refresh live subscription/key validity status from PostgreSQL (/auth/me)
+  useEffect(() => {
+    if (!token || token.startsWith('demo_') || token.startsWith('offline_')) return;
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+    fetch(`${apiBase}/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((me) => {
+        if (me?.subscriptionSummary) {
+          const sum = me.subscriptionSummary;
+          setSubscription((prev) => {
+            const nextPlan: PlanType = sum.planTier || prev.planType;
+            const updated: CompanySubscription = {
+              ...prev,
+              id: me.companyId || prev.id,
+              companyName: me.companyName || prev.companyName,
+              planType: nextPlan,
+              trialDaysLeft: sum.trialDaysLeft ?? prev.trialDaysLeft,
+              isExpired: Boolean(sum.isExpired),
+              userSeatsAllocated: sum.memberLimit ?? getPlanSeatQuota(nextPlan),
+            };
+            try {
+              localStorage.setItem('das_crm_subscription', JSON.stringify(updated));
+            } catch (_) {}
+            return updated;
+          });
+        }
+      })
+      .catch(() => {});
+  }, [token]);
+
   // localStorage hydration is fully handled by the lazy useState initializer above.
   // Enforce plan features
   useEffect(() => {

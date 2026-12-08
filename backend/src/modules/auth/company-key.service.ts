@@ -182,6 +182,82 @@ export class CompanyKeyService {
     });
   }
 
+  /** Extend validity / expiry date of a Company Registration Key (and its linked org/subscription if bound) */
+  async extendCompanyKeyExpiry(keyIdOrKey: string, expiryDate: string) {
+    const cleanInput = (keyIdOrKey || '').trim();
+    const parsedDate = new Date(expiryDate.includes('T') ? expiryDate : `${expiryDate}T23:59:59.999Z`);
+    if (isNaN(parsedDate.getTime())) {
+      throw new Error('Invalid expiry date format');
+    }
+
+    const now = new Date();
+    const isStillActive = parsedDate > now;
+    const diffDays = Math.max(0, Math.ceil((parsedDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+
+    const keyRecord = await this.prisma.companyRegistrationKey.findFirst({
+      where: {
+        OR: [{ id: cleanInput }, { key: cleanInput.toUpperCase() }],
+      },
+    });
+
+    if (!keyRecord) {
+      return null;
+    }
+
+    const updatedKey = await this.prisma.companyRegistrationKey.update({
+      where: { id: keyRecord.id },
+      data: {
+        expiresAt: parsedDate,
+        validityDays: diffDays,
+        status: isStillActive ? KeyStatus.ACTIVE : KeyStatus.EXPIRED,
+      },
+    });
+
+    if (keyRecord.usedByOrganizationId) {
+      const org = await this.prisma.organization.findUnique({
+        where: { id: keyRecord.usedByOrganizationId },
+      });
+      if (org) {
+        const currentSettings = (org.settings as any) || {};
+        await this.prisma.organization.update({
+          where: { id: org.id },
+          data: {
+            isActive: isStillActive,
+            settings: {
+              ...currentSettings,
+              expiryDate: parsedDate.toISOString().split('T')[0],
+              requestedValidityDays: diffDays,
+            },
+          },
+        });
+        await this.prisma.subscription.updateMany({
+          where: { organizationId: org.id },
+          data: {
+            expiresAt: parsedDate,
+            trialExpiresAt: parsedDate,
+            isActive: isStillActive,
+            isTrialActive: isStillActive,
+          },
+        });
+        await this.prisma.userInviteKey.updateMany({
+          where: { organizationId: org.id },
+          data: {
+            expiresAt: parsedDate,
+            validityDays: diffDays,
+            status: isStillActive ? KeyStatus.ACTIVE : KeyStatus.EXPIRED,
+          },
+        });
+      }
+    }
+
+    return {
+      key: updatedKey.key,
+      expiryDate: parsedDate.toISOString().split('T')[0],
+      validityDays: diffDays,
+      isExpired: !isStillActive,
+    };
+  }
+
   /** Revoke/Block a user invite key */
   async revokeUserKey(keyId: string) {
     return this.prisma.userInviteKey.update({

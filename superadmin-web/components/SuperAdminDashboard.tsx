@@ -1055,6 +1055,7 @@ export function SuperAdminDashboard() {
   const [extendReason, setExtendReason] = useState('');
   const [extendSaving, setExtendSaving] = useState(false);
   const [extendSuccessMsg, setExtendSuccessMsg] = useState('');
+  const [extendErrorMsg, setExtendErrorMsg] = useState('');
 
   // Selected company for employee table - defaults immediately to Adorable Trading
   const [selectedCompanyId, setSelectedCompanyId] = useState<string>('cmuev7n3o000mikew7je1tdiw');
@@ -2062,19 +2063,33 @@ export function SuperAdminDashboard() {
     }
   };
 
+  const getTodayIsoDate = (): string => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const addDaysIsoDate = (baseIso: string, days: number): string => {
+    const clean = (baseIso || getTodayIsoDate()).split('T')[0];
+    const parts = clean.split('-').map((n) => parseInt(n, 10));
+    if (parts.length !== 3 || parts.some((n) => isNaN(n))) {
+      return new Date(Date.now() + days * 86400000).toISOString().split('T')[0];
+    }
+    const utcDt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+    return utcDt.toISOString().split('T')[0];
+  };
+
   const handleOpenExtendModal = (comp: CompanyRecord) => {
     setExtendingCompany(comp);
     setExtendSuccessMsg('');
-    const today = new Date();
-    const compExpiryTime = comp.expiryDate ? new Date(comp.expiryDate.includes('T') ? comp.expiryDate : `${comp.expiryDate}T23:59:59`).getTime() : 0;
-    const isCurrentFuture = compExpiryTime > today.getTime();
-    const base = isCurrentFuture && comp.expiryDate
-      ? new Date(comp.expiryDate.includes('T') ? comp.expiryDate : `${comp.expiryDate}T00:00:00`)
-      : today;
-
-    const future = new Date(base);
-    future.setDate(future.getDate() + 30);
-    const dateStr = future.toISOString().split('T')[0];
+    setExtendErrorMsg('');
+    const todayIso = getTodayIsoDate();
+    const compExpiryTime = comp.expiryDate ? new Date(comp.expiryDate.includes('T') ? comp.expiryDate : `${comp.expiryDate}T23:59:59.999Z`).getTime() : 0;
+    const isCurrentFuture = compExpiryTime > Date.now();
+    const baseIso = isCurrentFuture && comp.expiryDate ? comp.expiryDate.split('T')[0] : todayIso;
+    const dateStr = addDaysIsoDate(baseIso, 30);
 
     setCustomExpiryDate(dateStr);
     setExtendDaysCount(30);
@@ -2085,37 +2100,33 @@ export function SuperAdminDashboard() {
 
   const handleApplyDaysPreset = (days: number) => {
     setExtendDaysCount(days);
-    const today = new Date();
-    const compExpiryTime = extendingCompany?.expiryDate ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T23:59:59`).getTime() : 0;
-    const isCurrentFuture = compExpiryTime > today.getTime();
-    const base = (extendBaseMode === 'currentExpiry' && isCurrentFuture && extendingCompany?.expiryDate)
-      ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T00:00:00`)
-      : today;
-    const target = new Date(base);
-    target.setDate(target.getDate() + days);
-    setCustomExpiryDate(target.toISOString().split('T')[0]);
+    const todayIso = getTodayIsoDate();
+    const compExpiryTime = extendingCompany?.expiryDate ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T23:59:59.999Z`).getTime() : 0;
+    const isCurrentFuture = compExpiryTime > Date.now();
+    const baseIso = (extendBaseMode === 'currentExpiry' && isCurrentFuture && extendingCompany?.expiryDate)
+      ? extendingCompany.expiryDate.split('T')[0]
+      : todayIso;
+    setCustomExpiryDate(addDaysIsoDate(baseIso, days));
   };
 
   const handleCustomDaysChange = (val: string) => {
     setExtendDaysCount(val);
     const num = parseInt(val, 10);
     if (!isNaN(num) && num > 0) {
-      const today = new Date();
-      const compExpiryTime = extendingCompany?.expiryDate ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T23:59:59`).getTime() : 0;
-      const isCurrentFuture = compExpiryTime > today.getTime();
-      const base = (extendBaseMode === 'currentExpiry' && isCurrentFuture && extendingCompany?.expiryDate)
-        ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T00:00:00`)
-        : today;
-      const target = new Date(base);
-      target.setDate(target.getDate() + num);
-      setCustomExpiryDate(target.toISOString().split('T')[0]);
+      const todayIso = getTodayIsoDate();
+      const compExpiryTime = extendingCompany?.expiryDate ? new Date(extendingCompany.expiryDate.includes('T') ? extendingCompany.expiryDate : `${extendingCompany.expiryDate}T23:59:59.999Z`).getTime() : 0;
+      const isCurrentFuture = compExpiryTime > Date.now();
+      const baseIso = (extendBaseMode === 'currentExpiry' && isCurrentFuture && extendingCompany?.expiryDate)
+        ? extendingCompany.expiryDate.split('T')[0]
+        : todayIso;
+      setCustomExpiryDate(addDaysIsoDate(baseIso, num));
     }
   };
 
   const handleCustomDateChange = (dateStr: string) => {
     setCustomExpiryDate(dateStr);
     if (dateStr) {
-      const target = new Date(dateStr + 'T23:59:59').getTime();
+      const target = new Date(dateStr + 'T23:59:59.999Z').getTime();
       const now = Date.now();
       const diffDays = Math.max(0, Math.ceil((target - now) / (1000 * 60 * 60 * 24)));
       setExtendDaysCount(diffDays);
@@ -2125,125 +2136,145 @@ export function SuperAdminDashboard() {
   const handleSaveCustomExpiry = async () => {
     if (!extendingCompany || !customExpiryDate) return;
     setExtendSaving(true);
+    setExtendErrorMsg('');
+    setExtendSuccessMsg('');
 
     const cleanDate = customExpiryDate.includes('T') ? customExpiryDate.split('T')[0] : customExpiryDate;
-    const targetTime = new Date(`${cleanDate}T23:59:59`).getTime();
+    const targetTime = new Date(`${cleanDate}T23:59:59.999Z`).getTime();
     const nowTime = Date.now();
     const isStillActive = targetTime > nowTime;
     const daysLeft = Math.max(0, Math.ceil((targetTime - nowTime) / (1000 * 60 * 60 * 24)));
 
-    // 1. Optimistically update local React state
+    // 1. Dispatch authoritative expiry update to Next.js API route (or NestJS backend directly as fallback)
+    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+    const payload = {
+      expiryDate: cleanDate,
+      validityDays: daysLeft,
+      registrationKey: extendingCompany.registrationKey,
+      companyName: extendingCompany.name,
+      reason: extendReason || undefined,
+    };
+
+    const endpoints = [
+      `${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`,
+      `/api/super-admin/companies/${extendingCompany.id}/expiry`,
+    ];
+
+    let backendResponseData: any = null;
+    let lastErrorMessage = '';
+
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.persistedToDb !== false) {
+          backendResponseData = data;
+          break;
+        }
+        if (data?.error || data?.message) {
+          lastErrorMessage = data.error || data.message;
+        }
+      } catch (err: any) {
+        lastErrorMessage = err?.message || 'Network error reaching backend';
+      }
+    }
+
+    if (!backendResponseData) {
+      setExtendSaving(false);
+      setExtendErrorMsg(
+        lastErrorMessage || 'Could not persist extension to backend database. Please check backend connection and try again.'
+      );
+      return;
+    }
+
+    const finalExpiry = backendResponseData.expiryDate || cleanDate;
+    const finalDaysLeft = backendResponseData.trialDaysLeft ?? daysLeft;
+    const finalIsExpired = backendResponseData.isExpired ?? !isStillActive;
+
+    // 2. Update local React state immediately
     setCompanies(prev => prev.map(c => {
       if (c.id === extendingCompany.id || c.registrationKey === extendingCompany.registrationKey) {
         return {
           ...c,
-          expiryDate: cleanDate,
-          isExpired: !isStillActive,
-          trialDaysLeft: daysLeft,
-          validityDays: daysLeft,
-          isActive: isStillActive,
+          expiryDate: finalExpiry,
+          isExpired: finalIsExpired,
+          trialDaysLeft: finalDaysLeft,
+          validityDays: finalDaysLeft,
+          isActive: !finalIsExpired,
           settings: {
             ...c.settings,
-            expiryDate: cleanDate,
-            requestedValidityDays: daysLeft,
+            expiryDate: finalExpiry,
+            requestedValidityDays: finalDaysLeft,
           },
         };
       }
       return c;
     }));
 
-    // Update keysList so registration key table immediately displays updated expiry
     setKeysList(prev => prev.map(k => {
       if (k.companyName === extendingCompany.name || k.key === extendingCompany.registrationKey) {
         return {
           ...k,
-          expiresAt: `${cleanDate}T23:59:59.000Z`,
-          validityDays: daysLeft,
-          status: isStillActive ? 'ACTIVE' : 'EXPIRED',
+          expiresAt: `${finalExpiry}T23:59:59.000Z`,
+          validityDays: finalDaysLeft,
+          status: !finalIsExpired ? 'ACTIVE' : 'EXPIRED',
         };
       }
       return k;
     }));
 
-    // Update viewCompanyDetails if open
     setViewCompanyDetails((prev: any) => {
       if (!prev) return prev;
       return {
         ...prev,
         organization: {
           ...prev.organization,
-          isActive: isStillActive,
+          isActive: !finalIsExpired,
           settings: {
             ...prev.organization?.settings,
-            expiryDate: cleanDate,
-            requestedValidityDays: daysLeft,
+            expiryDate: finalExpiry,
+            requestedValidityDays: finalDaysLeft,
           },
         },
         subscription: {
           ...prev.subscription,
-          expiresAt: `${cleanDate}T23:59:59.000Z`,
-          trialExpiresAt: `${cleanDate}T23:59:59.000Z`,
-          isActive: isStillActive,
-          isTrialActive: isStillActive,
+          expiresAt: `${finalExpiry}T23:59:59.999Z`,
+          trialExpiresAt: `${finalExpiry}T23:59:59.999Z`,
+          isActive: !finalIsExpired,
+          isTrialActive: !finalIsExpired,
         },
-        expiryDate: cleanDate,
-        isExpired: !isStillActive,
-        trialDaysLeft: daysLeft,
+        expiryDate: finalExpiry,
+        isExpired: finalIsExpired,
+        trialDaysLeft: finalDaysLeft,
       };
     });
 
-    // 2. Persist to browser localStorage for cross-tab & reload resilience
+    // Clear stale localStorage override so authoritative DB state is always respected
     if (typeof window !== 'undefined') {
       try {
         const storedOverrides = JSON.parse(localStorage.getItem('das_crm_company_expiry_overrides') || '{}');
-        storedOverrides[extendingCompany.id] = {
-          expiryDate: cleanDate,
-          trialDaysLeft: daysLeft,
-          validityDays: daysLeft,
-          isExpired: !isStillActive,
-          updatedAt: new Date().toISOString(),
-        };
+        delete storedOverrides[extendingCompany.id];
         if (extendingCompany.registrationKey) {
-          storedOverrides[extendingCompany.registrationKey] = storedOverrides[extendingCompany.id];
+          delete storedOverrides[extendingCompany.registrationKey];
         }
         localStorage.setItem('das_crm_company_expiry_overrides', JSON.stringify(storedOverrides));
       } catch (_) {}
     }
 
-    // 3. Dispatch API calls to Next.js route AND Backend API
-    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-
-    const endpoints = [
-      `/api/super-admin/companies/${extendingCompany.id}/expiry`,
-      `${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`,
-      `/api/super-admin/companies/${extendingCompany.id}`,
-      `${apiBase}/auth/super-admin/companies/${extendingCompany.id}`,
-    ];
-
-    for (const url of endpoints) {
-      try {
-        await fetch(url, {
-          method: 'PATCH',
-          headers,
-          body: JSON.stringify({
-            expiryDate: cleanDate,
-            validityDays: daysLeft,
-          }),
-        });
-      } catch (err) {
-        // Continue to next fallback endpoint
-      }
-    }
-
-    setExtendSuccessMsg(`Successfully extended ${extendingCompany.name} plan to ${cleanDate} (${daysLeft} days active)!`);
+    setExtendSuccessMsg(`Successfully extended ${extendingCompany.name} & key validity to ${finalExpiry} (${finalDaysLeft} days active)!`);
+    fetchBackendData().catch(() => {});
     setTimeout(() => {
       setExtendSaving(false);
       setExtendModalOpen(false);
-    }, 600);
+    }, 650);
   };
 
   const handleExtendCompanyExpiry = (companyId: string, daysToExtend: number = 30) => {
@@ -5272,10 +5303,8 @@ export function SuperAdminDashboard() {
                     type="button"
                     onClick={() => {
                       setExtendBaseMode('today');
-                      const target = new Date();
                       const days = typeof extendDaysCount === 'number' ? extendDaysCount : parseInt(extendDaysCount, 10) || 30;
-                      target.setDate(target.getDate() + days);
-                      setCustomExpiryDate(target.toISOString().split('T')[0]);
+                      setCustomExpiryDate(addDaysIsoDate(getTodayIsoDate(), days));
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-extrabold border transition-all text-center ${
                       extendBaseMode === 'today'
@@ -5283,16 +5312,14 @@ export function SuperAdminDashboard() {
                         : 'bg-muted/50 text-muted-foreground hover:text-foreground border-border'
                     }`}
                   >
-                    From Today ({new Date().toISOString().split('T')[0]})
+                    From Today ({getTodayIsoDate()})
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setExtendBaseMode('currentExpiry');
-                      const target = new Date(extendingCompany.expiryDate);
                       const days = typeof extendDaysCount === 'number' ? extendDaysCount : parseInt(extendDaysCount, 10) || 30;
-                      target.setDate(target.getDate() + days);
-                      setCustomExpiryDate(target.toISOString().split('T')[0]);
+                      setCustomExpiryDate(addDaysIsoDate(extendingCompany.expiryDate, days));
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-extrabold border transition-all text-center ${
                       extendBaseMode === 'currentExpiry'
@@ -5417,7 +5444,12 @@ export function SuperAdminDashboard() {
               </div>
             </div>
 
-            {/* Success message banner */}
+            {/* Error & Success message banners */}
+            {extendErrorMsg && (
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                <AlertCircle size={16} /> {extendErrorMsg}
+              </div>
+            )}
             {extendSuccessMsg && (
               <div className="p-3 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-2">
                 <CheckCircle2 size={16} /> {extendSuccessMsg}
