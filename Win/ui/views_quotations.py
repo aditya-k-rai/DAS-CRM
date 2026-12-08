@@ -2,7 +2,8 @@
 views_quotations.py — DAS CRM Quotations View
 Quotation management with full create/edit/details workflow.
 """
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QObject
+import threading
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
@@ -10,6 +11,17 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QLineEdit, QComboBox, QMessageBox, QDialog,
                               QDialogButtonBox, QTabWidget, QTextEdit)
 import webbrowser
+
+
+class _QuotesSignals(QObject):
+    loaded = pyqtSignal(list)
+
+
+def _parse_q_amt(val) -> int:
+    try:
+        return int(float(str(val or "0").replace("₹", "").replace("$", "").replace(",", "").strip() or 0))
+    except ValueError:
+        return 0
 
 
 class QuotationsView(QFrame):
@@ -44,6 +56,8 @@ class QuotationsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _QuotesSignals()
+        self._signals.loaded.connect(self._on_quotes_loaded)
         self.quotations = list(self.SAMPLE_QUOTATIONS)
         self._setup_ui()
         self._populate_table()
@@ -186,31 +200,69 @@ class QuotationsView(QFrame):
         sl.addStretch()
         layout.addWidget(status_bar)
 
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            res = self.api_client.fetch_quotations_sync()
+            if res.success and isinstance(res.data, list):
+                normalized = []
+                for idx, q in enumerate(res.data):
+                    amt = q.get("totalAmount") or q.get("total") or q.get("amount") or 0
+                    normalized.append({
+                        "id": str(q.get("quotationNumber") or q.get("quoteNumber") or q.get("id") or f"QT-{idx+1}"),
+                        "party": q.get("partyName") or q.get("clientName") or (q.get("lead", {}) or {}).get("name") or "Client",
+                        "subject": q.get("subject") or q.get("title") or "Quotation",
+                        "date": str(q.get("issueDate") or q.get("createdAt") or "")[:10] or "—",
+                        "valid": str(q.get("validUntil") or "")[:10] or "—",
+                        "amount": amt if isinstance(amt, str) and "₹" in amt else f"₹{_parse_q_amt(amt):,}",
+                        "status": str(q.get("status") or "Draft").replace("_", " ").title(),
+                    })
+                self._signals.loaded.emit(normalized)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_quotes_loaded(self, quotes: list):
+        self.quotations = quotes
+        self._populate_table()
+
     def _populate_table(self):
         self.table.setRowCount(len(self.quotations))
         for row, q in enumerate(self.quotations):
             data = [q["id"], q["party"], q["subject"], q["date"], q["valid"], q["amount"], q["status"]]
             for col, val in enumerate(data):
-                item = QTableWidgetItem(val)
+                item = QTableWidgetItem(str(val))
                 item.setFont(QFont("Segoe UI", 10))
                 if col == 0:
                     item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
                     item.setForeground(QColor("#60A5FA"))
                 if col == 6:
-                    color = self.STATUS_COLORS.get(val, "#64748B")
+                    color = self.STATUS_COLORS.get(str(val).title(), "#64748B")
                     item.setForeground(QColor(color))
                 self.table.setItem(row, col, item)
+        self.count_lbl.setText(f"{len(self.quotations)} quotations")
+        total = sum(_parse_q_amt(q.get("amount", 0)) for q in self.quotations)
+        self.status_lbl.setText(f"✓ {len(self.quotations)} quotations · Total: ₹{total:,}")
 
     def _on_search(self, text):
+        q = (text or "").lower().strip()
         for row in range(self.table.rowCount()):
-            match = any(text.lower() in self.table.item(row, c).text().lower()
-                        for c in range(self.table.columnCount()))
+            if not q:
+                self.table.setRowHidden(row, False)
+                continue
+            match = any(
+                self.table.item(row, c) and q in self.table.item(row, c).text().lower()
+                for c in range(self.table.columnCount())
+            )
             self.table.setRowHidden(row, not match)
 
     def _on_filter(self):
-        status = self.status_filter.currentText()
+        status = self.status_filter.currentText().lower()
         for row in range(self.table.rowCount()):
-            match = status == "All Status" or self.table.item(row, 6).text() == status
+            item = self.table.item(row, 6)
+            match = status == "all status" or (item and item.text().lower() == status)
             self.table.setRowHidden(row, not match)
 
     def _toolbar_action(self, action: str):
@@ -264,7 +316,13 @@ class QuotationsView(QFrame):
         QMessageBox.information(self, "WhatsApp", "WhatsApp sharing coming soon.")
 
     def _duplicate(self):
-        QMessageBox.information(self, "Duplicate", "Duplicate quotation coming soon.")
+        row = self.table.currentRow()
+        if 0 <= row < len(self.quotations):
+            src = dict(self.quotations[row])
+            src["id"] = f"{src['id']}-COPY"
+            src["status"] = "Draft"
+            self.quotations.insert(row + 1, src)
+            self._populate_table()
 
     def _delete_selected(self):
         row = self.table.currentRow()

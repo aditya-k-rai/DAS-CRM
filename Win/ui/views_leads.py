@@ -7,11 +7,12 @@ import csv
 import io
 import json
 import os
+import threading
 import webbrowser
 from datetime import datetime
 from typing import Any, Optional
 
-from PyQt6.QtCore import (Qt, QTimer, QStringListModel, QSortFilterProxyModel,
+from PyQt6.QtCore import (Qt, QTimer, QObject, QStringListModel, QSortFilterProxyModel,
                             QRegularExpression, pyqtSignal)
 from PyQt6.QtGui import QFont, QAction, QColor, QPainter, QBrush, QPen
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -52,6 +53,10 @@ class StatusBadgeDelegate(QStyledItemDelegate):
                          int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter),
                          text)
         painter.restore()
+
+
+class _LeadsSignals(QObject):
+    loaded = pyqtSignal(list, bool, str)
 
 
 class LeadsView(QFrame):
@@ -101,6 +106,8 @@ class LeadsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _LeadsSignals()
+        self._signals.loaded.connect(self._on_leads_loaded)
         self.leads = list(self.SAMPLE_LEADS)
         self._setup_ui()
         self._populate_table()
@@ -132,6 +139,23 @@ class LeadsView(QFrame):
         hl.addWidget(self.count_label)
 
         hl.addSpacing(8)
+
+        # Refresh button
+        refresh_btn = QPushButton("🔄  Refresh")
+        refresh_btn.setFont(QFont("Segoe UI", 10))
+        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                color: #94A3B8;
+                border: 1px solid #2A3A5C;
+                border-radius: 6px;
+                padding: 6px 12px;
+            }
+            QPushButton:hover { background: rgba(255,255,255,0.06); color: #E2E8F0; }
+        """)
+        refresh_btn.clicked.connect(self.refresh)
+        hl.addWidget(refresh_btn)
 
         # Import button
         import_btn = QPushButton("📥  Import")
@@ -345,6 +369,53 @@ class LeadsView(QFrame):
 
         layout.addWidget(status_bar)
 
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            self.status_label.setText(f"✓ Showing {len(self.leads)} local/demo leads")
+            return
+        self.status_label.setText("⟳ Syncing leads from server...")
+
+        def _worker():
+            res = self.api_client.fetch_leads_sync(limit=250)
+            if res.success and isinstance(res.data, list):
+                normalized = []
+                for idx, raw in enumerate(res.data):
+                    assigned = raw.get("assignedTo")
+                    rep_name = (
+                        raw.get("assignedRep")
+                        or raw.get("assignedToName")
+                        or (assigned.get("name") if isinstance(assigned, dict) else None)
+                        or "Unassigned"
+                    )
+                    val = raw.get("value") or raw.get("estimatedValue") or raw.get("budget") or "₹0"
+                    normalized.append({
+                        "id": str(raw.get("id") or f"lead-{idx}"),
+                        "name": raw.get("name") or raw.get("fullName") or "Unnamed Lead",
+                        "company": raw.get("company") or raw.get("companyName") or "—",
+                        "email": raw.get("email") or "—",
+                        "phone": raw.get("phone") or raw.get("mobile") or "—",
+                        "status": str(raw.get("status") or "New Lead").replace("_", " ").title(),
+                        "value": val if isinstance(val, str) else f"₹{int(float(val or 0)):,}",
+                        "source": raw.get("source") or "Direct",
+                        "priority": str(raw.get("priority") or "Medium").title(),
+                        "city": raw.get("city") or "—",
+                        "assignedRep": rep_name,
+                    })
+                self._signals.loaded.emit(normalized, True, "")
+            else:
+                self._signals.loaded.emit([], False, res.message or "Sync failed")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_leads_loaded(self, leads: list, ok: bool, err: str):
+        if ok:
+            self.leads = leads
+            self._populate_table()
+            self.status_label.setText(f"✓ Synced {len(self.leads)} live leads from server")
+        else:
+            self.status_label.setText(f"⚠ Backend sync unavailable ({err}); showing cached leads")
+
     def _populate_table(self):
         self.table.setRowCount(len(self.leads))
         for row, lead in enumerate(self.leads):
@@ -358,23 +429,31 @@ class LeadsView(QFrame):
                     item.setForeground(QColor("#60A5FA"))
                 self.table.setItem(row, col, item)
         self.count_label.setText(f"{len(self.leads)} leads")
+        self._on_filter()
 
     def _on_search(self, text):
+        q = (text or "").lower().strip()
         for row in range(self.table.rowCount()):
-            match = text.lower() in self.table.item(row, 0).text().lower() or \
-                    text.lower() in self.table.item(row, 1).text().lower() or \
-                    text.lower() in self.table.item(row, 2).text().lower()
-            self.table.setRowHidden(row, not match)
+            if not q:
+                self.table.setRowHidden(row, False)
+                continue
+            vals = [
+                (self.table.item(row, c).text().lower() if self.table.item(row, c) else "")
+                for c in (0, 1, 2, 3)
+            ]
+            self.table.setRowHidden(row, not any(q in v for v in vals))
         self.status_label.setText(f"✓ Showing {self.table.rowCount()} leads")
 
     def _on_filter(self):
-        status = self.status_filter.currentText()
-        priority = self.priority_filter.currentText()
+        status = self.status_filter.currentText().lower()
+        priority = self.priority_filter.currentText().lower()
         for row in range(self.table.rowCount()):
-            status_match = status == "All Status" or \
-                           self.table.item(row, 4).text() == status
-            priority_match = priority == "All Priority" or \
-                              self.table.item(row, 7).text() == priority
+            st_item = self.table.item(row, 4)
+            pr_item = self.table.item(row, 7)
+            st_val = st_item.text().lower() if st_item else ""
+            pr_val = pr_item.text().lower() if pr_item else ""
+            status_match = status == "all status" or st_val == status
+            priority_match = priority == "all priority" or pr_val == priority
             self.table.setRowHidden(row, not (status_match and priority_match))
 
     def _show_context_menu(self, pos):
@@ -402,13 +481,27 @@ class LeadsView(QFrame):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             lead = dlg.get_data()
             lead["id"] = str(len(self.leads) + 1)
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                res = self.api_client.create_lead_sync({
+                    "name": lead.get("name"),
+                    "company": lead.get("company"),
+                    "email": lead.get("email"),
+                    "phone": lead.get("phone"),
+                    "status": str(lead.get("status", "NEW")).upper().replace(" ", "_"),
+                    "source": lead.get("source"),
+                    "city": lead.get("city"),
+                })
+                if res.success:
+                    self.refresh()
+                    self.status_label.setText(f"✓ Lead '{lead['name']}' saved to cloud")
+                    return
             self.leads.insert(0, lead)
             self._populate_table()
             self.status_label.setText(f"✓ Lead '{lead['name']}' added successfully")
 
     def _edit_selected(self):
         row = self.table.currentRow()
-        if row < 0:
+        if row < 0 or row >= len(self.leads):
             return
         lead = self.leads[row]
         dlg = _LeadFormDialog("Edit Lead", self, lead)
@@ -416,6 +509,14 @@ class LeadsView(QFrame):
             updated = dlg.get_data()
             updated["id"] = lead["id"]
             self.leads[row] = updated
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                self.api_client.update_lead_sync(lead["id"], {
+                    "name": updated.get("name"),
+                    "company": updated.get("company"),
+                    "email": updated.get("email"),
+                    "phone": updated.get("phone"),
+                    "status": str(updated.get("status", "NEW")).upper().replace(" ", "_"),
+                })
             self._populate_table()
 
     def _delete_selected(self):
@@ -427,7 +528,11 @@ class LeadsView(QFrame):
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             for row in rows:
-                self.leads.pop(row)
+                if 0 <= row < len(self.leads):
+                    lid = self.leads[row].get("id")
+                    if lid and self.api_client and getattr(self.api_client, "is_live", False):
+                        self.api_client.delete_lead_sync(lid)
+                    self.leads.pop(row)
             self._populate_table()
 
     def _bulk_delete(self):
@@ -435,10 +540,13 @@ class LeadsView(QFrame):
 
     def _log_call(self):
         row = self.table.currentRow()
-        if row < 0:
+        if row < 0 or row >= len(self.leads):
             return
-        name = self.table.item(row, 0).text()
-        QMessageBox.information(self, "Log Call", f"Call logging for: {name}")
+        lead = self.leads[row]
+        name = lead.get("name", "Lead")
+        if self.api_client and getattr(self.api_client, "is_live", False) and lead.get("id"):
+            self.api_client.log_lead_call_sync(lead["id"], "CONNECTED", f"Desktop call logged for {name}")
+        QMessageBox.information(self, "Log Call", f"✓ Call logged for {name}.")
 
     def _add_note(self):
         row = self.table.currentRow()

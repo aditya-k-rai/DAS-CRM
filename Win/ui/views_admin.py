@@ -2,7 +2,12 @@
 views_admin.py — DAS CRM Admin Panel
 Tenant settings, user management, role configuration, audit logs.
 """
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QObject
+import threading
+
+
+class _AdminSignals(QObject):
+    users_loaded = pyqtSignal(list)
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
@@ -19,7 +24,47 @@ class AdminView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _AdminSignals()
+        self._signals.users_loaded.connect(self._on_users_loaded)
         self._setup_ui()
+
+    def set_user(self, user_info: dict):
+        company = (user_info or {}).get("company_name") or "DAS CRM Workspace"
+        if hasattr(self, "tenant_lbl"):
+            self.tenant_lbl.setText(f"<span style='color:#94A3B8'>Tenant:</span> <span style='color:#60A5FA'>{company}</span>")
+
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            res = self.api_client.fetch_users_sync()
+            if res.success and isinstance(res.data, list):
+                self._signals.users_loaded.emit(res.data)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_users_loaded(self, users: list):
+        if not users or not hasattr(self, "users_table"):
+            return
+        self.users_table.setRowCount(len(users))
+        for row, u in enumerate(users):
+            name = u.get("name") or f"{u.get('firstName', '')} {u.get('lastName', '')}".strip() or "User"
+            email = u.get("email") or "—"
+            role_obj = u.get("role")
+            role = role_obj.get("name") if isinstance(role_obj, dict) else (role_obj or "SALES_EXEC")
+            status = "Active" if u.get("isActive", True) else "Inactive"
+            last_act = str(u.get("updatedAt") or u.get("lastLoginAt") or "—")[:10]
+            for col, val in enumerate((name, email, str(role), status, last_act)):
+                item = QTableWidgetItem(str(val))
+                item.setFont(QFont("Segoe UI", 10))
+                if col == 0:
+                    item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+                    item.setForeground(QColor("#60A5FA"))
+                if col == 3:
+                    item.setForeground(QColor("#22C55E" if status == "Active" else "#F59E0B"))
+                self.users_table.setItem(row, col, item)
 
     def _setup_ui(self):
         self.setStyleSheet("background: #0D1117;")
@@ -39,9 +84,9 @@ class AdminView(QFrame):
         hl.addWidget(title)
         hl.addStretch()
 
-        tenant_lbl = QLabel("<span style='color:#94A3B8'>Tenant:</span> <span style='color:#60A5FA'>DAS CRM Demo</span>")
-        tenant_lbl.setFont(QFont("Segoe UI", 10))
-        hl.addWidget(tenant_lbl)
+        self.tenant_lbl = QLabel("<span style='color:#94A3B8'>Tenant:</span> <span style='color:#60A5FA'>DAS CRM Demo</span>")
+        self.tenant_lbl.setFont(QFont("Segoe UI", 10))
+        hl.addWidget(self.tenant_lbl)
 
         layout.addWidget(header)
 
@@ -82,6 +127,7 @@ class AdminView(QFrame):
         layout.addLayout(toolbar)
 
         table = QTableWidget()
+        self.users_table = table
         table.setColumnCount(6)
         table.setHorizontalHeaderLabels(["Name", "Email", "Role", "Status", "Last Active", "Actions"])
         table.horizontalHeader().setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))

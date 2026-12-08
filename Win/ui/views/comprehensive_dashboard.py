@@ -1,4 +1,4 @@
-﻿"""
+"""
 DAS CRM Windows Application - Comprehensive Dashboard Implementation
 Full-featured executive dashboard with deep analytics, charts, and real-time metrics.
 """
@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QDate, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QColor, QBrush
-from PyQt6.QtChart import QChart, QChartView, QBarSeries, QBarSet, QBarCategoryAxis, QValueAxis
+from PyQt6.QtCharts import QChart, QChartView, QBarSeries, QBarSet, QBarCategoryAxis, QValueAxis
 from PyQt6.QtCore import QSize
 
 

@@ -2,7 +2,8 @@
 views_deals.py — DAS CRM Deals & Pipeline View
 Kanban board, deal cards, deal details, stage management.
 """
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+import threading
 from PyQt6.QtGui import QFont, QColor, QPainter
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QSizePolicy,
@@ -91,12 +92,23 @@ class DealCard(QFrame):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
+            self.clicked.emit(str(self.deal.get("id", "")))
         super().mouseReleaseEvent(event)
 
 
 class StageColumn(QFrame):
     """Single pipeline stage column with deal cards."""
     deal_moved = pyqtSignal(str, str)  # deal_id, new_stage
+    card_selected = pyqtSignal(dict)
+
+    STAGE_DOTS = {
+        "New": "🔵",
+        "Qualified": "🟣",
+        "Proposal": "🟡",
+        "Negotiation": "🩷",
+        "Closed Won": "🟢",
+        "Closed Lost": "🔴",
+    }
 
     def __init__(self, stage: str, deals: list, parent=None):
         super().__init__(parent)
@@ -120,7 +132,7 @@ class StageColumn(QFrame):
         header.setStyleSheet(f"background: {color}22; border-radius: 8px 8px 0 0;")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(12, 0, 12, 0)
-        title = QLabel(f"{DealCard.STAGE_COLORS.get(self.stage, '⚪')}  {self.stage}")
+        title = QLabel(f"{self.STAGE_DOTS.get(self.stage, '⚪')}  {self.stage}")
         title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {color}; background: transparent;")
         hl.addWidget(title)
@@ -156,6 +168,28 @@ class StageColumn(QFrame):
 
         scroll.setWidget(cards_widget)
         layout.addWidget(scroll, stretch=1)
+
+    def _on_card_click(self, deal: dict):
+        self.card_selected.emit(deal)
+
+
+class _DealsSignals(QObject):
+    loaded = pyqtSignal(list, bool)
+
+
+def _parse_deal_value(val) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val or "0").replace("₹", "").replace("$", "").replace(",", "").strip()
+    if s.upper().endswith("L"):
+        try:
+            return float(s[:-1].strip()) * 100000.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
 
 
 class DealsView(QFrame):
@@ -195,6 +229,8 @@ class DealsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _DealsSignals()
+        self._signals.loaded.connect(self._on_deals_loaded)
         self.deals = list(self.SAMPLE_DEALS)
         self._setup_ui()
 
@@ -219,18 +255,20 @@ class DealsView(QFrame):
         hl.addStretch()
 
         # Stats
-        total_value = sum(
-            int(d.get("value", "0").replace("₹", "").replace(",", "").replace("L", "00000").replace(" ", ""))
-            for d in self.deals if d.get("stage") != "Closed Lost"
-        )
-        open_deals = len([d for d in self.deals if d.get("stage") not in ("Closed Won", "Closed Lost")])
+        self.stat_lbl = QLabel("")
+        self.stat_lbl.setFont(QFont("Segoe UI", 10))
+        hl.addWidget(self.stat_lbl)
+        self._update_stats()
 
-        stat_lbl = QLabel(f"<span style='color:#94A3B8'>Open Deals:</span> "
-                          f"<span style='color:#60A5FA;font-weight:bold'>{open_deals}</span>  "
-                          f"<span style='color:#94A3B8'>Pipeline:</span> "
-                          f"<span style='color:#22C55E;font-weight:bold'>₹{total_value // 100000:.1f}L</span>")
-        stat_lbl.setFont(QFont("Segoe UI", 10))
-        hl.addWidget(stat_lbl)
+        refresh_btn = QPushButton("🔄  Refresh")
+        refresh_btn.setFont(QFont("Segoe UI", 10))
+        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_btn.setStyleSheet("""
+            QPushButton { background: transparent; color: #94A3B8; border: 1px solid #2A3A5C; border-radius: 6px; padding: 6px 12px; }
+            QPushButton:hover { background: rgba(255,255,255,0.06); color: #E2E8F0; }
+        """)
+        refresh_btn.clicked.connect(self.refresh)
+        hl.addWidget(refresh_btn)
 
         add_btn = QPushButton("➕  Add Deal")
         add_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
@@ -262,36 +300,125 @@ class DealsView(QFrame):
         board.setFrameShape(QFrame.Shape.NoFrame)
 
         board_widget = QWidget()
-        board_layout = QHBoxLayout(board_widget)
-        board_layout.setContentsMargins(16, 16, 16, 16)
-        board_layout.setSpacing(16)
+        self.board_layout = QHBoxLayout(board_widget)
+        self.board_layout.setContentsMargins(16, 16, 16, 16)
+        self.board_layout.setSpacing(16)
 
         self.stage_widgets = {}
+        self._populate_columns()
+
+        board_widget.setMinimumHeight(540)
+        board.setWidgetResizable(True)
+        board.setWidget(board_widget)
+        layout.addWidget(board, stretch=1)
+
+    def _update_stats(self):
+        total_value = sum(
+            _parse_deal_value(d.get("value", 0))
+            for d in self.deals if d.get("stage") != "Closed Lost"
+        )
+        open_deals = len([d for d in self.deals if d.get("stage") not in ("Closed Won", "Closed Lost")])
+        self.stat_lbl.setText(
+            f"<span style='color:#94A3B8'>Open Deals:</span> "
+            f"<span style='color:#60A5FA;font-weight:bold'>{open_deals}</span>  "
+            f"<span style='color:#94A3B8'>Pipeline:</span> "
+            f"<span style='color:#22C55E;font-weight:bold'>₹{total_value / 100000:.1f}L</span>"
+        )
+
+    def _populate_columns(self):
+        while self.board_layout.count():
+            item = self.board_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.stage_widgets.clear()
         for stage in self.STAGES:
             stage_deals = [d for d in self.deals if d.get("stage") == stage]
             col = StageColumn(stage, stage_deals)
+            col.card_selected.connect(self._open_deal_dialog)
             self.stage_widgets[stage] = col
-            board_layout.addWidget(col)
+            self.board_layout.addWidget(col)
+        self.board_layout.addStretch()
 
-        board_layout.addStretch()
-        board.setWidget(board_widget)
-        layout.addWidget(board, stretch=1)
+    def _normalize_stage(self, raw_stage: str) -> str:
+        s = str(raw_stage or "New").upper().replace("_", " ")
+        mapping = {
+            "NEW": "New",
+            "PROSPECTING": "New",
+            "QUALIFIED": "Qualified",
+            "PROPOSAL": "Proposal",
+            "NEGOTIATION": "Negotiation",
+            "WON": "Closed Won",
+            "CLOSED WON": "Closed Won",
+            "LOST": "Closed Lost",
+            "CLOSED LOST": "Closed Lost",
+        }
+        return mapping.get(s, "New")
+
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            res = self.api_client.fetch_deals_sync()
+            if res.success and isinstance(res.data, list):
+                normalized = []
+                for idx, d in enumerate(res.data):
+                    val = d.get("value") or d.get("amount") or 0
+                    normalized.append({
+                        "id": str(d.get("id") or f"deal-{idx}"),
+                        "name": d.get("title") or d.get("name") or "Untitled Deal",
+                        "company": d.get("company") or d.get("companyName") or "—",
+                        "value": val if isinstance(val, str) else f"₹{int(float(val or 0)):,}",
+                        "priority": "🔥" if str(d.get("priority", "")).upper() == "HIGH" else "⚡",
+                        "stage": self._normalize_stage(d.get("stage") or d.get("status")),
+                        "days": "Live",
+                        "rep": d.get("assignedToName") or "Team",
+                    })
+                self._signals.loaded.emit(normalized, True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_deals_loaded(self, deals: list, ok: bool):
+        if ok:
+            self.deals = deals
+            self._refresh_board()
+
+    def _open_deal_dialog(self, deal: dict):
+        stage, ok = QInputDialog.getItem(
+            self,
+            deal.get("name", "Move Deal"),
+            f"Company: {deal.get('company', '—')}\nValue: {deal.get('value', '—')}\n\nMove to Stage:",
+            self.STAGES,
+            self.STAGES.index(deal["stage"]) if deal.get("stage") in self.STAGES else 0,
+            False,
+        )
+        if ok and stage and stage != deal.get("stage"):
+            deal["stage"] = stage
+            if self.api_client and getattr(self.api_client, "is_live", False) and deal.get("id"):
+                self.api_client.update_deal_stage_sync(deal["id"], stage.upper().replace(" ", "_"))
+            self._refresh_board()
 
     def _add_deal(self):
         dlg = _AddDealDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             deal = dlg.get_data()
             deal["id"] = str(len(self.deals) + 1)
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                res = self.api_client.create_deal_sync({
+                    "title": deal.get("name"),
+                    "value": _parse_deal_value(deal.get("value")),
+                    "stage": str(deal.get("stage", "New")).upper().replace(" ", "_"),
+                })
+                if res.success:
+                    self.refresh()
+                    return
             self.deals.append(deal)
             self._refresh_board()
 
     def _refresh_board(self):
-        for stage, col in self.stage_widgets.items():
-            col.setParent(None)
-        for stage in self.STAGES:
-            stage_deals = [d for d in self.deals if d.get("stage") == stage]
-            col = StageColumn(stage, stage_deals)
-            self.stage_widgets[stage] = col
+        self._update_stats()
+        self._populate_columns()
 
 
 class _AddDealDialog(QDialog):

@@ -195,7 +195,55 @@ class MainWindow(QMainWindow):
             lay.addWidget(lbl)
             return w
 
-        return view_cls(api_client=self.api_client, sync_engine=self.sync_engine)
+        try:
+            view = view_cls(api_client=self.api_client, sync_engine=self.sync_engine)
+        except TypeError:
+            view = view_cls()
+        if hasattr(view, "set_user"):
+            try:
+                view.set_user(self._user)
+            except Exception:
+                pass
+        if hasattr(view, "navigate_requested"):
+            try:
+                view.navigate_requested.connect(self._navigate_to)
+            except Exception:
+                pass
+        return view
+
+    def _setup_backend_toast(self):
+        """Initialize the floating backend status pill above all views."""
+        self.backend_toast = BackendToastWidget(self)
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self.backend_toast.hide)
+        self._position_backend_toast()
+        if getattr(self.api_client, "is_live", False):
+            self.show_backend_toast(f"Connected: {self._user.get('company_name', 'Live Cloud')}")
+
+    def _position_backend_toast(self):
+        if not hasattr(self, "backend_toast") or self.backend_toast is None:
+            return
+        self.backend_toast.adjustSize()
+        w = max(220, self.backend_toast.sizeHint().width() + 12)
+        h = self.backend_toast.height()
+        x = max(16, self.width() - w - 24)
+        y = max(16, self.height() - h - 20)
+        self.backend_toast.setGeometry(x, y, w, h)
+        self.backend_toast.raise_()
+
+    def show_backend_toast(self, message: str = "Backend Refreshed & Active", duration_ms: int = 3000):
+        if not hasattr(self, "backend_toast") or self.backend_toast is None:
+            return
+        self.backend_toast.set_message(message)
+        self._position_backend_toast()
+        self.backend_toast.show()
+        self.backend_toast.raise_()
+        self._toast_timer.start(duration_ms)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_backend_toast()
 
     # ── UI Setup ───────────────────────────────────────────────────────────────
 
@@ -248,6 +296,39 @@ class MainWindow(QMainWindow):
                 border-radius: 4px;
                 padding: 4px 8px;
             }
+            QDialog, QMessageBox {
+                background-color: #111827;
+                color: #E2E8F0;
+            }
+            QMessageBox QLabel {
+                color: #E2E8F0;
+                background: transparent;
+            }
+            QMessageBox QPushButton {
+                background-color: #1E3A5C;
+                color: #E2E8F0;
+                border: 1px solid #2A4A7C;
+                border-radius: 6px;
+                padding: 6px 16px;
+                min-width: 72px;
+            }
+            QMessageBox QPushButton:hover {
+                background-color: #2563EB;
+                color: #FFFFFF;
+            }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTextEdit {
+                background-color: #161F30;
+                color: #E2E8F0;
+                border: 1px solid #2A3A5C;
+                border-radius: 6px;
+                padding: 5px 8px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1A2332;
+                color: #E2E8F0;
+                selection-background-color: #2563EB;
+                border: 1px solid #2A3A5C;
+            }
         """
         QApplication.instance().setStyle(QStyleFactory.create('Fusion'))
         QApplication.instance().setStyleSheet(stylesheet)
@@ -261,14 +342,6 @@ class MainWindow(QMainWindow):
 
         # Sidebar
         self.sidebar = Sidebar(self)
-        self.sidebar.view_requested.connect(self._on_sidebar_view_requested)
-        self.sidebar.logout_btn.clicked.connect(self._logout)
-        self.sidebar.update_user(
-            name=self._user.get("name", "User"),
-            role=self._user.get("role", "Staff"),
-            tenant=self._user.get("company_name", "DAS CRM"),
-            role_key=self._role_key,
-        )
         self.sidebar.setFixedWidth(200)
         main_layout.addWidget(self.sidebar)
 
@@ -281,11 +354,19 @@ class MainWindow(QMainWindow):
             view = self._create_view_instance(view_key)
             if view is not None:
                 self._views[view_key] = view
-                idx = self.content_stack.addWidget(view)
-                if can_access_view(self._role_key, view_key):
-                    view_instance = view
-                else:
+                self.content_stack.addWidget(view)
+                if not can_access_view(self._role_key, view_key):
                     self._access_denied_views[view_key] = view
+
+        # Connect sidebar AFTER views exist so initial update_user routes properly
+        self.sidebar.view_requested.connect(self._on_sidebar_view_requested)
+        self.sidebar.logout_btn.clicked.connect(self._logout)
+        self.sidebar.update_user(
+            name=self._user.get("name", "User"),
+            role=self._user.get("role", "Staff"),
+            tenant=self._user.get("company_name", "DAS CRM"),
+            role_key=self._role_key,
+        )
 
     # ── Navigation ────────────────────────────────────────────────────────────
 

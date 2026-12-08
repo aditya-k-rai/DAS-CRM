@@ -2,7 +2,13 @@
 views_hr.py — DAS CRM HR & Attendance View
 Team management, attendance tracking, leave calendar.
 """
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+import threading
+
+
+class _HRSignals(QObject):
+    loaded = pyqtSignal(list, list)
+    punched = pyqtSignal(bool, str)
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
@@ -19,6 +25,9 @@ class HRView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _HRSignals()
+        self._signals.loaded.connect(self._on_hr_loaded)
+        self._signals.punched.connect(self._on_punch_result)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -85,21 +94,79 @@ class HRView(QFrame):
         self.clock_label.setText(now.strftime("%H:%M:%S"))
 
     def _toggle_punch(self):
-        self._punched_in = not self._punched_in
+        next_in = not self._punched_in
+        if self.api_client and getattr(self.api_client, "is_live", False):
+            self.punch_btn.setEnabled(False)
+            action = "in" if next_in else "out"
+
+            def _worker():
+                res = self.api_client.punch_attendance_sync(action)
+                self._signals.punched.emit(res.success, res.message or ("Recorded" if res.success else "Failed"))
+
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            self._apply_punch_ui(next_in, local=True)
+
+    def _on_punch_result(self, ok: bool, msg: str):
+        self.punch_btn.setEnabled(True)
+        if ok:
+            self._apply_punch_ui(not self._punched_in, local=False)
+            self.refresh()
+        else:
+            QMessageBox.warning(self, "Attendance", f"Could not record punch: {msg}")
+
+    def _apply_punch_ui(self, punched_in: bool, local: bool = False):
+        self._punched_in = punched_in
+        tag = " (Local)" if local else " (Cloud Synced)"
         if self._punched_in:
             self.punch_btn.setText("🕐  Punch Out")
             self.punch_btn.setStyleSheet("""
                 QPushButton { background: #EF4444; color: white; border: none; border-radius: 6px; padding: 8px 16px; }
                 QPushButton:hover { background: #DC2626; }
             """)
-            QMessageBox.information(self, "Punch In", "✅ Punched in at " + self.clock_label.text())
+            QMessageBox.information(self, "Punch In", f"✅ Punched in at {self.clock_label.text()}{tag}")
         else:
             self.punch_btn.setText("🕐  Punch In")
             self.punch_btn.setStyleSheet("""
                 QPushButton { background: #22C55E; color: white; border: none; border-radius: 6px; padding: 8px 16px; }
                 QPushButton:hover { background: #16A34A; }
             """)
-            QMessageBox.information(self, "Punch Out", "👋 Punched out at " + self.clock_label.text())
+            QMessageBox.information(self, "Punch Out", f"👋 Punched out at {self.clock_label.text()}{tag}")
+
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            att_r = self.api_client.fetch_attendance_sync()
+            usr_r = self.api_client.fetch_users_sync()
+            att = att_r.data if (att_r.success and isinstance(att_r.data, list)) else []
+            usr = usr_r.data if (usr_r.success and isinstance(usr_r.data, list)) else []
+            self._signals.loaded.emit(att, usr)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_hr_loaded(self, records: list, users: list):
+        if records and hasattr(self, "attendance_table"):
+            self.attendance_table.setRowCount(len(records))
+            for row, r in enumerate(records):
+                user_obj = r.get("user") if isinstance(r.get("user"), dict) else {}
+                emp = user_obj.get("name") or r.get("userName") or "Employee"
+                date_str = str(r.get("date") or r.get("checkInAt") or "")[:10] or "—"
+                cin = str(r.get("checkInAt") or r.get("punchIn") or "—")[11:19] or "—"
+                cout = str(r.get("checkOutAt") or r.get("punchOut") or "—")[11:19] or "—"
+                status = str(r.get("status") or "Present").title()
+                for col, val in enumerate((emp, date_str, cin, cout, status)):
+                    item = QTableWidgetItem(str(val))
+                    item.setFont(QFont("Segoe UI", 10))
+                    if col == 0:
+                        item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+                        item.setForeground(QColor("#60A5FA"))
+                    if col == 4:
+                        color = "#22C55E" if "PRESENT" in status.upper() else "#F59E0B"
+                        item.setForeground(QColor(color))
+                    self.attendance_table.setItem(row, col, item)
 
     def _build_attendance_tab(self) -> QWidget:
         widget = QWidget()
@@ -126,6 +193,7 @@ class HRView(QFrame):
         layout.addWidget(info)
 
         table = QTableWidget()
+        self.attendance_table = table
         table.setColumnCount(5)
         table.setHorizontalHeaderLabels(["Employee", "Date", "Check In", "Check Out", "Status"])
         table.horizontalHeader().setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))

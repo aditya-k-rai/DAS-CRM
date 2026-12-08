@@ -101,8 +101,10 @@ class StatCard(QFrame):
 class ManagerDashboardView(QWidget):
     """Manager Dashboard with Team Performance Metrics"""
 
-    def __init__(self, parent=None):
+    def __init__(self, api_client=None, sync_engine=None, parent=None):
         super().__init__(parent)
+        self.api_client = api_client
+        self.sync_engine = sync_engine
         self.setStyleSheet("""
             QWidget { background-color: #090d16; }
             QLabel { color: #f8fafc; }
@@ -111,6 +113,9 @@ class ManagerDashboardView(QWidget):
 
         self.teamMembers = list(FALLBACK_TEAM)
         self._build_ui()
+
+    def refresh(self):
+        pass
 
     def _build_ui(self):
         """Build manager dashboard UI"""

@@ -9,11 +9,14 @@ from PyQt6.QtWidgets import (
     QScrollArea, QFrame, QTableWidget, QTableWidgetItem, QAbstractItemView,
     QMessageBox, QDialog, QComboBox, QDateEdit, QCheckBox
 )
-from PyQt6.QtCore import Qt, QDate, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QDate, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QBrush, QColor
 from dataclasses import dataclass
-import asyncio
 import threading
+
+
+class _TasksSignals(QObject):
+    tasks_loaded = pyqtSignal(list)
 
 # ─────────────────────────────────────────────────────────────────────────────────────
 # DATA MODELS
@@ -290,6 +293,8 @@ class TasksView(QWidget):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _TasksSignals()
+        self._signals.tasks_loaded.connect(self._on_tasks_loaded)
         self.setStyleSheet("""
             QWidget { background-color: #090d16; }
             QLabel { color: #f8fafc; }
@@ -483,6 +488,14 @@ class TasksView(QWidget):
         dialog = CreateTaskModal(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             task = dialog.get_task()
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                self.api_client.create_task_sync({
+                    "purpose": task.title,
+                    "notes": task.description,
+                    "dueAt": f"{task.dueDate}T10:30:00.000Z",
+                    "priority": task.priority,
+                    "channel": task.category,
+                })
             self.tasksList.insert(0, task)
             self._refresh_tasks_table()
             QMessageBox.information(self, "✓ Task Created", f"Created task: {task.title}")
@@ -502,27 +515,29 @@ class TasksView(QWidget):
         dialog = TaskDetailsModal(task, self)
         dialog.exec()
 
+    def _on_tasks_loaded(self, backend_tasks: list):
+        if backend_tasks:
+            self.tasksList = backend_tasks
+            self._refresh_tasks_table()
+
     def refresh(self):
-        """Load tasks from backend API asynchronously if available"""
+        """Load tasks from backend API asynchronously via Qt signal."""
         self.refreshed.emit()
-        if not self.api_client:
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
             return
 
         def _fetch_tasks_worker():
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                resp = loop.run_until_complete(self.api_client.get_tasks())
-                loop.close()
-
-                if resp and resp.success and isinstance(resp.data, list) and len(resp.data) > 0:
+                resp = self.api_client.fetch_tasks_sync()
+                if resp and resp.success and isinstance(resp.data, list):
                     backend_tasks = []
                     for item in resp.data:
                         t_id = str(item.get("id", f"t-{len(backend_tasks)}"))
                         title = item.get("purpose") or item.get("title") or "Follow-up Touchpoint"
                         desc = item.get("notes") or item.get("outcomeNote") or ""
-                        assigned = item.get("assignedToName") or (item.get("assignedTo", {}) or {}).get("name") or "Sales Rep"
-                        due = (item.get("dueAt") or item.get("scheduledDate") or "")[:10] or "2026-10-30"
+                        assigned_obj = item.get("assignedTo")
+                        assigned = item.get("assignedToName") or (assigned_obj.get("name") if isinstance(assigned_obj, dict) else None) or "Sales Rep"
+                        due = str(item.get("dueAt") or item.get("scheduledDate") or "")[:10] or "2026-11-05"
                         prio = str(item.get("priority", "MEDIUM")).upper()
                         if prio not in PRIORITY_OPTIONS:
                             prio = "MEDIUM"
@@ -537,9 +552,7 @@ class TasksView(QWidget):
                             dueDate=due, priority=prio, status=status, category=category
                         ))
 
-                    if backend_tasks:
-                        self.tasksList = backend_tasks
-                        QTimer.singleShot(0, self._refresh_tasks_table)
+                    self._signals.tasks_loaded.emit(backend_tasks)
             except Exception:
                 pass
 

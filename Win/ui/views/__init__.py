@@ -16,15 +16,25 @@ from ..views_integrations import IntegrationsView
 from ..views_admin import AdminView
 from ..views_settings import SettingsView
 from ..views_help import HelpView
+from ..views_goals import GoalsView
+from ..views_interior_calculator import InteriorCalculatorView
+from .tasks_view import TasksView
+from .manager_dashboard_view import ManagerDashboardView
+from .team_leader_dashboard_view import TeamLeaderDashboardView
 from ..views_add_company import AddCompanyDialog
 from ..views_add_party import AddPartyDialog
 from ..views_create_quotation import CreateQuotationDialog
 
 __all__ = [
     'DashboardView',
+    'ManagerDashboardView',
+    'TeamLeaderDashboardView',
     'LeadsView',
     'DealsView',
+    'TasksView',
+    'GoalsView',
     'QuotationsView',
+    'InteriorCalculatorView',
     'ProductsView',
     'ContactsView',
     'ReportsView',

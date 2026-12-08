@@ -20,6 +20,7 @@ from PyQt6.QtGui import (
 )
 
 # Production API helpers (real HTTP calls, no mocks)
+import core.auth_api as auth_api_mod
 from core.auth_api import (
     fetch_public_companies,
     workspace_login,
@@ -487,20 +488,19 @@ class GradientBanner(QWidget):
             ly = self.height() // 2 - 110
             painter.drawPixmap(lx, ly, self._logo_pix)
 
-        # DAS CRM text
-        p = QPainter(self)
-        p.setPen(QColor("#FFFFFF"))
-        p.setFont(QFont("Segoe UI", 26, QFont.Weight.Bold))
+        # DAS CRM text (reuse single active painter)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.setFont(QFont("Segoe UI", 26, QFont.Weight.Bold))
         text_y_offset = 20 if (self._logo_pix and not self._logo_pix.isNull()) else -24
-        p.drawText(self.rect().adjusted(24, text_y_offset, -24, text_y_offset),
-                   Qt.AlignmentFlag.AlignCenter, "DAS CRM")
+        painter.drawText(self.rect().adjusted(24, text_y_offset, -24, text_y_offset),
+                         Qt.AlignmentFlag.AlignCenter, "DAS CRM")
 
         # Sub text
-        p.setPen(QColor("#818CF8"))
-        p.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#818CF8"))
+        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
         sub_y_offset = text_y_offset + 54
-        p.drawText(self.rect().adjusted(24, sub_y_offset, -24, sub_y_offset),
-                   Qt.AlignmentFlag.AlignCenter, "Enterprise Sales Solutions")
+        painter.drawText(self.rect().adjusted(24, sub_y_offset, -24, sub_y_offset),
+                         Qt.AlignmentFlag.AlignCenter, "Enterprise Sales Solutions")
 
 
 # ─── Main Login Window ─────────────────────────────────────────────────────────
@@ -1394,7 +1394,7 @@ class LoginWindow(QDialog):
                         "role": self._selected_role.replace("_", " ").title(),
                         "role_key": self._selected_role,
                         "access_token": "demo_offline_token",
-                        "tenant_url": "https://dascrm-backend.onrender.com/api/v1",
+                        "tenant_url": auth_api_mod.BACKEND_BASE,
                         "company_id": "comp_acme",
                         "company_name": "Acme Sales Solutions",
                     }
@@ -1418,7 +1418,7 @@ class LoginWindow(QDialog):
             "role_key": role_from_server,
             "email": user.get("email", self._email),
             "access_token": result.get("accessToken", ""),
-            "tenant_url": "https://dascrm-backend.onrender.com/api/v1",
+            "tenant_url": auth_api_mod.BACKEND_BASE,
             "company_id": result.get("organizationId", user.get("organizationId", "")),
             "company_name": result.get("companyName", ""),
         }
@@ -1530,7 +1530,7 @@ class LoginWindow(QDialog):
             "role_key": role_from_server,
             "email": user.get("email", self._staff_email),
             "access_token": result.get("accessToken", ""),
-            "tenant_url": "https://dascrm-backend.onrender.com/api/v1",
+            "tenant_url": auth_api_mod.BACKEND_BASE,
             "company_id": result.get("organizationId", ""),
             "company_name": result.get("companyName", self._validated_org_name),
         }
@@ -1587,6 +1587,9 @@ class LoginWindow(QDialog):
 class ForgotPasswordDialog(QDialog):
     """Forgot password flow — step 1: email, step 2: OTP + new password."""
 
+    _otp_sent = pyqtSignal(dict)
+    _pw_reset = pyqtSignal(dict)
+
     def __init__(self, parent=None, initial_email: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Reset Account Password")
@@ -1600,6 +1603,8 @@ class ForgotPasswordDialog(QDialog):
         self._loading = False
         self._msg = None
         self._error = None
+        self._otp_sent.connect(self._on_otp_sent_result)
+        self._pw_reset.connect(self._on_password_reset_result)
         self._build_ui()
 
     def _build_ui(self):
@@ -1747,7 +1752,7 @@ class ForgotPasswordDialog(QDialog):
 
         def _run():
             res = forgot_password_request(email)
-            QTimer.singleShot(0, lambda: self._on_otp_sent_result(res))
+            self._otp_sent.emit(res)
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -1778,7 +1783,7 @@ class ForgotPasswordDialog(QDialog):
 
         def _run():
             res = forgot_password_reset(self._email.strip().lower(), otp, new_pass)
-            QTimer.singleShot(0, lambda: self._on_password_reset_result(res))
+            self._pw_reset.emit(res)
 
         threading.Thread(target=_run, daemon=True).start()
 

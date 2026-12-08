@@ -85,8 +85,10 @@ class StatCard(QFrame):
 class TeamLeaderDashboardView(QWidget):
     """Team Leader Dashboard with Direct Report Metrics"""
 
-    def __init__(self, parent=None):
+    def __init__(self, api_client=None, sync_engine=None, parent=None):
         super().__init__(parent)
+        self.api_client = api_client
+        self.sync_engine = sync_engine
         self.setStyleSheet("""
             QWidget { background-color: #090d16; }
             QLabel { color: #f8fafc; }
@@ -95,6 +97,9 @@ class TeamLeaderDashboardView(QWidget):
 
         self.directReports = list(FALLBACK_DIRECT_REPORTS)
         self._build_ui()
+
+    def refresh(self):
+        pass
 
     def _build_ui(self):
         """Build team leader dashboard UI"""

@@ -1,19 +1,62 @@
 """
-views_dashboard.py — DAS CRM Dashboard View
-Executive KPI cards, charts, recent activity, quick actions.
+views_dashboard.py — DAS CRM Live Role-Aware Executive Dashboard
+Live KPI cards, sparklines, dark-themed PyQt6 Charts, recent leads,
+upcoming follow-ups, and working quick actions backed by DASCRMApiClient.
 """
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-                              QLabel, QFrame, QPushButton, QScrollArea,
-                              QSizePolicy, QSpacerItem)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QPainter, QColor, QLinearGradient, QBrush
-from PyQt6.QtCharts import QChartView, QLineSeries, QBarSeries, QBarSet, QPieSeries, QChart
-from datetime import datetime, timedelta
-import random
+import threading
+from datetime import datetime
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QLabel, QFrame, QPushButton, QScrollArea, QDialog, QMessageBox
+)
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtGui import QFont, QPainter, QColor, QPen
+from PyQt6.QtCharts import (
+    QChartView, QLineSeries, QBarSeries, QBarSet, QPieSeries, QChart,
+    QValueAxis, QBarCategoryAxis
+)
+
+
+class _DashboardSignals(QObject):
+    bundle_loaded = pyqtSignal(dict)
+
+
+def _format_inr(amount: float) -> str:
+    try:
+        val = float(amount or 0)
+    except (TypeError, ValueError):
+        return "₹0"
+    if val >= 10000000:
+        return f"₹{val / 10000000:.2f}Cr"
+    if val >= 100000:
+        return f"₹{val / 100000:.1f}L"
+    if val >= 1000:
+        return f"₹{val:,.0f}"
+    return f"₹{int(val)}"
+
+
+def _parse_money(raw) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    cleaned = str(raw).replace("₹", "").replace("$", "").replace(",", "").strip()
+    multiplier = 1.0
+    if cleaned.upper().endswith("L"):
+        multiplier = 100000.0
+        cleaned = cleaned[:-1].strip()
+    elif cleaned.upper().endswith("K"):
+        multiplier = 1000.0
+        cleaned = cleaned[:-1].strip()
+    try:
+        return float(cleaned) * multiplier
+    except ValueError:
+        return 0.0
 
 
 class KPICard(QFrame):
-    """Single KPI metric card with icon, value, label, trend."""
+    """Single KPI metric card with icon, live-updatable value, label, and trend."""
+
     def __init__(self, icon: str, value: str, label: str, trend: str, trend_up: bool = True,
                  accent: str = "#3B82F6", parent=None):
         super().__init__(parent)
@@ -23,7 +66,7 @@ class KPICard(QFrame):
         self._setup_ui(icon, value, label, trend)
 
     def _setup_ui(self, icon, value, label, trend):
-        self.setFixedHeight(120)
+        self.setFixedHeight(124)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("""
             QFrame {
@@ -37,68 +80,106 @@ class KPICard(QFrame):
         layout.setSpacing(6)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel(f"<span style='font-size:18px'>{icon}</span>"))
+        icon_lbl = QLabel(icon)
+        icon_lbl.setFont(QFont("Segoe UI Emoji", 16))
+        icon_lbl.setStyleSheet("background: transparent; border: none;")
+        top.addWidget(icon_lbl)
         top.addStretch()
-        trend_color = "#22C55E" if self.trend_up else "#EF4444"
-        trend_label = QLabel(f"<span style='color:{trend_color};font-size:11px'>▲ {trend}</span>")
-        top.addWidget(trend_label)
+
+        self.trend_label = QLabel()
+        self.trend_label.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        top.addWidget(self.trend_label)
         layout.addLayout(top)
 
-        val = QLabel(value)
-        val.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        val.setStyleSheet("color: #F1F5F9; background: transparent;")
-        layout.addWidget(val)
+        self.val_label = QLabel(value)
+        self.val_label.setFont(QFont("Segoe UI", 19, QFont.Weight.Bold))
+        self.val_label.setStyleSheet("color: #F1F5F9; background: transparent; border: none;")
+        layout.addWidget(self.val_label)
 
-        lbl = QLabel(label)
-        lbl.setFont(QFont("Segoe UI", 10))
-        lbl.setStyleSheet("color: #94A3B8; background: transparent;")
-        layout.addWidget(lbl)
+        self.name_label = QLabel(label)
+        self.name_label.setFont(QFont("Segoe UI", 10))
+        self.name_label.setStyleSheet("color: #94A3B8; background: transparent; border: none;")
+        layout.addWidget(self.name_label)
         layout.addStretch()
+
+        self.set_value(value, trend, self.trend_up)
 
     def set_value(self, value: str, trend: str, trend_up: bool):
         self._value = value
         self.trend_up = trend_up
-        self.update()
+        self.val_label.setText(str(value))
+        trend_color = "#22C55E" if trend_up else "#F59E0B"
+        arrow = "▲" if trend_up else "•"
+        self.trend_label.setText(f"{arrow} {trend}")
+        self.trend_label.setStyleSheet(f"color: {trend_color}; background: transparent; border: none;")
 
 
 class StatMiniChart(QFrame):
     """Mini sparkline chart in a card."""
+
     def __init__(self, data: list, color: str = "#3B82F6", parent=None):
         super().__init__(parent)
-        self.data = data
+        self.data = list(data or [])
         self.line_color = QColor(color)
-        self.setFixedHeight(50)
-        self.setStyleSheet("background: transparent;")
+        self.setFixedHeight(44)
+        self.setStyleSheet("background: transparent; border: none;")
+
+    def set_data(self, data: list):
+        self.data = list(data or [])
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not self.data:
+        if not self.data or len(self.data) < 2:
             return
         w, h = self.width(), self.height()
         min_v, max_v = min(self.data), max(self.data)
         rng = max_v - min_v if max_v != min_v else 1
         pts = []
         for i, v in enumerate(self.data):
-            x = int(i * (w - 4) / max(len(self.data) - 1, 1)) + 2
-            y = int(h - 4 - (v - min_v) / rng * (h - 8))
+            x = int(i * (w - 8) / max(len(self.data) - 1, 1)) + 4
+            y = int(h - 6 - (v - min_v) / rng * (h - 12))
             pts.append((x, y))
-        pen = QPen(self.line_color, 1.5)
+        pen = QPen(self.line_color, 2.0)
         painter.setPen(pen)
         for i in range(len(pts) - 1):
-            painter.drawLine(pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1])
+            painter.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
 
 
 class DashboardView(QFrame):
-    """Main dashboard with KPI cards, charts, and recent activity."""
-    refreshed = pyqtSignal()
+    """Role-aware Executive Dashboard backed by live API telemetry."""
 
-    def __init__(self, api_client=None, sync_engine=None, parent=None):
+    refreshed = pyqtSignal()
+    navigate_requested = pyqtSignal(str)
+
+    def __init__(self, api_client=None, sync_engine=None, user_info=None, parent=None):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._user = user_info or {}
+        self._is_loading = False
+        self._signals = _DashboardSignals()
+        self._signals.bundle_loaded.connect(self._apply_live_bundle)
         self._setup_ui()
         self._start_refresh_timer()
+        if self._user:
+            self.set_user(self._user)
+
+    def set_user(self, user_info: dict):
+        self._user = user_info or {}
+        role_key = str(self._user.get("role_key", "ADMIN")).upper()
+        name = self._user.get("name", "User")
+        company = self._user.get("company_name", "DAS CRM")
+        titles = {
+            "ADMIN": "Executive Command Dashboard",
+            "MANAGER": "Department Manager Dashboard",
+            "TEAM_LEADER": "Team Leader Dashboard",
+            "SALES_EXEC": "Sales Rep Performance Hub",
+            "HR": "HR & Operations Overview",
+        }
+        self.title_lbl.setText(f"📊  {titles.get(role_key, 'Executive Dashboard')}")
+        self.user_context_lbl.setText(f"{name}  •  {company}  •  {role_key.replace('_', ' ')}")
 
     def _setup_ui(self):
         self.setStyleSheet("background: #0D1117;")
@@ -108,29 +189,39 @@ class DashboardView(QFrame):
 
         # ── Header ───────────────────────────────────────────────────────
         header = QFrame()
-        header.setFixedHeight(64)
+        header.setFixedHeight(68)
         header.setStyleSheet("background: #0D1117; border-bottom: 1px solid #1E2A3C;")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(24, 0, 24, 0)
+        hl.setSpacing(12)
 
-        title = QLabel("📊  Executive Dashboard")
-        title.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
-        title.setStyleSheet("color: #F1F5F9; background: transparent;")
-        hl.addWidget(title)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.title_lbl = QLabel("📊  Executive Dashboard")
+        self.title_lbl.setFont(QFont("Segoe UI", 15, QFont.Weight.Bold))
+        self.title_lbl.setStyleSheet("color: #F1F5F9; background: transparent; border: none;")
+        title_col.addWidget(self.title_lbl)
+
+        self.user_context_lbl = QLabel("DAS CRM Workspace")
+        self.user_context_lbl.setFont(QFont("Segoe UI", 9))
+        self.user_context_lbl.setStyleSheet("color: #94A3B8; background: transparent; border: none;")
+        title_col.addWidget(self.user_context_lbl)
+        hl.addLayout(title_col)
+
         hl.addStretch()
 
         self.clock_label = QLabel("")
-        self.clock_label.setFont(QFont("Segoe UI", 11))
-        self.clock_label.setStyleSheet("color: #94A3B8; background: transparent;")
+        self.clock_label.setFont(QFont("Segoe UI", 10))
+        self.clock_label.setStyleSheet("color: #94A3B8; background: transparent; border: none;")
         hl.addWidget(self.clock_label)
 
-        self.sync_indicator = QLabel("● Online")
-        self.sync_indicator.setFont(QFont("Segoe UI", 10))
-        self.sync_indicator.setStyleSheet("color: #22C55E; background: transparent;")
+        self.sync_indicator = QLabel("● Ready")
+        self.sync_indicator.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.sync_indicator.setStyleSheet("color: #22C55E; background: transparent; border: none;")
         hl.addWidget(self.sync_indicator)
 
-        refresh_btn = QPushButton("🔄  Refresh")
-        refresh_btn.setFont(QFont("Segoe UI", 10))
+        refresh_btn = QPushButton("🔄  Refresh Live")
+        refresh_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.setStyleSheet("""
             QPushButton {
@@ -140,7 +231,7 @@ class DashboardView(QFrame):
                 border-radius: 6px;
                 padding: 6px 14px;
             }
-            QPushButton:hover { background: #2A4A7C; }
+            QPushButton:hover { background: #2A4A7C; color: #FFFFFF; }
         """)
         refresh_btn.clicked.connect(self.refresh)
         hl.addWidget(refresh_btn)
@@ -156,34 +247,32 @@ class DashboardView(QFrame):
         content = QWidget()
         content.setStyleSheet("background: #0D1117;")
         cl = QVBoxLayout(content)
-        cl.setContentsMargins(24, 20, 24, 20)
+        cl.setContentsMargins(24, 20, 24, 24)
         cl.setSpacing(20)
 
-        # ── KPI Cards ────────────────────────────────────────────────────
+        # ── KPI Cards + Sparklines ───────────────────────────────────────
         kpi_layout = QGridLayout()
         kpi_layout.setSpacing(16)
         self.kpi_cards = [
-            KPICard("👥", "1,247", "Total Leads", "+12.5%", True, "#3B82F6"),
-            KPICard("✅", "₹48.3L", "Pipeline Value", "+8.3%", True, "#22C55E"),
-            KPICard("📋", "89", "Open Quotations", "-3.1%", False, "#F59E0B"),
-            KPICard("🏆", "₹12.7L", "Closed Won MTD", "+22.1%", True, "#A855F7"),
+            KPICard("👥", "8", "Total Leads", "Sample / Syncing", True, "#3B82F6"),
+            KPICard("💰", "₹15.8L", "Pipeline Value", "Active Deals", True, "#22C55E"),
+            KPICard("📋", "6", "Open Quotations", "Quotes Tracked", True, "#F59E0B"),
+            KPICard("🏆", "₹2.1L", "Closed Won", "Won Revenue", True, "#A855F7"),
         ]
         for i, card in enumerate(self.kpi_cards):
             kpi_layout.addWidget(card, 0, i)
 
-        # Mini sparkline row
         spark_layout = QHBoxLayout()
         spark_layout.setSpacing(16)
         spark_data_sets = [
             ([5, 8, 6, 9, 7, 11, 10, 13, 12, 15], "#3B82F6"),
             ([10, 12, 11, 14, 13, 16, 15, 18, 17, 20], "#22C55E"),
-            ([8, 7, 9, 6, 8, 7, 5, 6, 4, 5], "#F59E0B"),
+            ([4, 6, 5, 8, 7, 9, 8, 10, 9, 11], "#F59E0B"),
             ([3, 5, 4, 7, 6, 9, 8, 11, 10, 13], "#A855F7"),
         ]
         self.spark_charts = []
         for data, color in spark_data_sets:
             spark = StatMiniChart(data, color)
-            spark.setFixedHeight(50)
             self.spark_charts.append(spark)
             spark_layout.addWidget(spark)
 
@@ -193,155 +282,179 @@ class DashboardView(QFrame):
         # ── Charts Row ───────────────────────────────────────────────────
         charts_layout = QHBoxLayout()
         charts_layout.setSpacing(16)
-
-        # Line chart - Lead trend
-        line_chart = self._build_line_chart()
-        charts_layout.addWidget(line_chart, 1)
-
-        # Bar chart - Monthly revenue
-        bar_chart = self._build_bar_chart()
-        charts_layout.addWidget(bar_chart, 1)
-
-        # Pie chart - Lead source
-        pie_chart = self._build_pie_chart()
-        charts_layout.addWidget(pie_chart, 1)
-
+        charts_layout.addWidget(self._build_line_chart(), 1)
+        charts_layout.addWidget(self._build_bar_chart(), 1)
+        charts_layout.addWidget(self._build_pie_chart(), 1)
         cl.addLayout(charts_layout)
 
         # ── Bottom Row ───────────────────────────────────────────────────
         bottom_layout = QHBoxLayout()
         bottom_layout.setSpacing(16)
-
-        # Recent leads
-        recent_frame = self._build_recent_leads()
-        bottom_layout.addWidget(recent_frame, 2)
-
-        # Upcoming tasks
-        tasks_frame = self._build_upcoming_tasks()
-        bottom_layout.addWidget(tasks_frame, 1)
-
-        # Quick actions
-        actions_frame = self._build_quick_actions()
-        bottom_layout.addWidget(actions_frame, 1)
-
+        bottom_layout.addWidget(self._build_recent_leads(), 2)
+        bottom_layout.addWidget(self._build_upcoming_tasks(), 1)
+        bottom_layout.addWidget(self._build_quick_actions(), 1)
         cl.addLayout(bottom_layout)
-        cl.addStretch()
 
+        self._render_recent_leads([
+            {"name": "Aditya Sharma", "company": "TechCorp India", "value": "₹4,50,000", "status": "Prospecting"},
+            {"name": "Priya Patel", "company": "Innovate Solutions", "value": "₹12,00,000", "status": "Proposal"},
+            {"name": "Vikram Malhotra", "company": "Apex Global", "value": "₹8,50,000", "status": "Negotiation"},
+            {"name": "Ananya Roy", "company": "Sun Realty", "value": "₹21,00,000", "status": "Closed Won"},
+        ])
+        self._render_upcoming_tasks([
+            {"title": "Follow up with Aditya Sharma", "dueAt": "Today, 3:00 PM"},
+            {"title": "Send proposal to Priya Patel", "dueAt": "Tomorrow, 10:00 AM"},
+            {"title": "Review Vikram Malhotra quote", "dueAt": "Tomorrow, 2:00 PM"},
+        ])
+
+        cl.addStretch()
         scroll.setWidget(content)
         layout.addWidget(scroll, stretch=1)
 
     def _build_line_chart(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(270)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 8, 8, 8)
-        title = QLabel("Lead Acquisition Trend")
+        layout.setContentsMargins(14, 12, 14, 12)
+        title = QLabel("Lead Pipeline Volume")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
         layout.addWidget(title)
-        layout.addSpacing(4)
 
-        series = QLineSeries()
-        series.setName("Leads")
-        months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun"]
-        values = [45, 62, 58, 78, 95, 112]
-        for i, v in enumerate(values):
-            series.append(i, v)
-        series.setColor(QColor("#3B82F6"))
+        self.line_series = QLineSeries()
+        self.line_series.setName("Leads")
+        self.line_series.setPen(QPen(QColor("#3B82F6"), 2.5))
+        for i, v in enumerate([12, 19, 15, 24, 28, 35]):
+            self.line_series.append(i, v)
 
         chart = QChart()
-        chart.addSeries(series)
+        chart.addSeries(self.line_series)
         chart.setBackgroundBrush(QColor("transparent"))
         chart.setPlotAreaBackgroundBrush(QColor("transparent"))
         chart.legend().hide()
-        chart.setFont(QFont("Segoe UI", 9))
+        chart.setMargins(chart.margins())
+
+        ax_x = QBarCategoryAxis()
+        ax_x.append(["W1", "W2", "W3", "W4", "W5", "Now"])
+        ax_x.setLabelsColor(QColor("#94A3B8"))
+        ax_x.setGridLineColor(QColor("#243247"))
+        chart.addAxis(ax_x, Qt.AlignmentFlag.AlignBottom)
+        self.line_series.attachAxis(ax_x)
+
+        ax_y = QValueAxis()
+        ax_y.setLabelsColor(QColor("#94A3B8"))
+        ax_y.setGridLineColor(QColor("#243247"))
+        ax_y.setLabelFormat("%d")
+        chart.addAxis(ax_y, Qt.AlignmentFlag.AlignLeft)
+        self.line_series.attachAxis(ax_y)
+        self._line_axis_y = ax_y
 
         view = QChartView(chart)
+        view.setMinimumHeight(210)
         view.setRenderHint(QPainter.RenderHint.Antialiasing)
         view.setStyleSheet("background: transparent; border: none;")
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         return frame
 
     def _build_bar_chart(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(270)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 8, 8, 8)
-        title = QLabel("Monthly Revenue (₹ Lakhs)")
+        layout.setContentsMargins(14, 12, 14, 12)
+        title = QLabel("Leads by Stage")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
         layout.addWidget(title)
-        layout.addSpacing(4)
 
-        bar_set = QBarSet("Revenue")
-        for v in [4.2, 5.8, 4.9, 6.3, 7.1, 8.4]:
-            bar_set << v
-        bar_set.setColor(QColor("#22C55E"))
+        self.bar_set = QBarSet("Count")
+        self.bar_set.setColor(QColor("#22C55E"))
+        for v in [4, 3, 2, 2]:
+            self.bar_set << v
 
         series = QBarSeries()
-        series.append(bar_set)
+        series.append(self.bar_set)
 
         chart = QChart()
         chart.addSeries(series)
         chart.setBackgroundBrush(QColor("transparent"))
         chart.legend().hide()
-        chart.setFont(QFont("Segoe UI", 9))
+
+        ax_x = QBarCategoryAxis()
+        ax_x.append(["New", "Qual.", "Prop.", "Won"])
+        ax_x.setLabelsColor(QColor("#94A3B8"))
+        ax_x.setGridLineColor(QColor("#243247"))
+        chart.addAxis(ax_x, Qt.AlignmentFlag.AlignBottom)
+        series.attachAxis(ax_x)
+
+        ax_y = QValueAxis()
+        ax_y.setLabelsColor(QColor("#94A3B8"))
+        ax_y.setGridLineColor(QColor("#243247"))
+        ax_y.setLabelFormat("%d")
+        chart.addAxis(ax_y, Qt.AlignmentFlag.AlignLeft)
+        series.attachAxis(ax_y)
+        self._bar_axis_y = ax_y
 
         view = QChartView(chart)
+        view.setMinimumHeight(210)
         view.setRenderHint(QPainter.RenderHint.Antialiasing)
         view.setStyleSheet("background: transparent; border: none;")
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         return frame
 
     def _build_pie_chart(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(270)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(14, 12, 14, 12)
         title = QLabel("Lead Sources")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
         layout.addWidget(title)
-        layout.addSpacing(4)
 
-        series = QPieSeries()
-        series.append("Facebook Ads", 35)
-        series.append("Google Ads", 28)
-        series.append("Website", 18)
-        series.append("Referral", 12)
-        series.append("Other", 7)
-        series.setHoleSize(0.45)
+        self.pie_series = QPieSeries()
+        self.pie_series.setHoleSize(0.45)
+        for label, count, color in [
+            ("Direct / Web", 35, "#3B82F6"),
+            ("Facebook / Meta", 28, "#8B5CF6"),
+            ("Referral", 20, "#22C55E"),
+            ("Other", 17, "#F59E0B"),
+        ]:
+            sl = self.pie_series.append(label, count)
+            sl.setBrush(QColor(color))
+            sl.setLabelColor(QColor("#CBD5E1"))
 
         chart = QChart()
-        chart.addSeries(series)
+        chart.addSeries(self.pie_series)
         chart.setBackgroundBrush(QColor("transparent"))
-        chart.legend().hide()
+        chart.legend().setLabelColor(QColor("#CBD5E1"))
+        chart.legend().setAlignment(Qt.AlignmentFlag.AlignBottom)
 
         view = QChartView(chart)
+        view.setMinimumHeight(210)
         view.setRenderHint(QPainter.RenderHint.Antialiasing)
         view.setStyleSheet("background: transparent; border: none;")
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         return frame
 
     def _build_recent_leads(self) -> QFrame:
@@ -351,36 +464,68 @@ class DashboardView(QFrame):
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        hdr = QHBoxLayout()
         title = QLabel("📋  Recent Leads")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
-        layout.addWidget(title)
-        layout.addSpacing(8)
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
+        hdr.addWidget(title)
+        hdr.addStretch()
+        view_all = QPushButton("View All →")
+        view_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        view_all.setStyleSheet("QPushButton { background: transparent; color: #60A5FA; border: none; font-size: 11px; } QPushButton:hover { color: #93C5FD; }")
+        view_all.clicked.connect(lambda: self.navigate_requested.emit("leads"))
+        hdr.addWidget(view_all)
+        layout.addLayout(hdr)
 
-        leads = [
-            ("Aditya Sharma", "TechCorp India", "₹4,50,000", "🔥 High"),
-            ("Priya Patel", "Innovate Solutions", "₹12,00,000", "🔥 High"),
-            ("Vikram Malhotra", "Apex Global", "₹8,50,000", "⚡ Medium"),
-            ("Ananya Roy", "Sun Realty", "₹21,00,000", "🔥 High"),
-            ("Rahul Singh", "NexGen Finance", "₹3,20,000", "⚡ Medium"),
-        ]
-        for name, company, value, priority in leads:
-            row = QFrame()
-            row.setStyleSheet("background: rgba(255,255,255,0.03); border-radius: 6px; padding: 6px;")
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(8, 4, 8, 4)
-            rl.addWidget(QLabel(f"<span style='color:#94A3B8;font-size:12px'>{name}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#64748B;font-size:11px'>{company}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#22C55E;font-size:11px;font-weight:bold'>{value}</span>"))
-            rl.addWidget(QLabel(f"<span style='font-size:11px'>{priority}</span>"))
-            layout.addWidget(row)
-
+        self.recent_leads_layout = QVBoxLayout()
+        self.recent_leads_layout.setSpacing(6)
+        layout.addLayout(self.recent_leads_layout)
         return frame
+
+    def _render_recent_leads(self, leads: list):
+        while self.recent_leads_layout.count():
+            item = self.recent_leads_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not leads:
+            empty = QLabel("No leads found yet.")
+            empty.setStyleSheet("color: #64748B; background: transparent; border: none;")
+            self.recent_leads_layout.addWidget(empty)
+            return
+        for lead in leads[:5]:
+            name = lead.get("name") or lead.get("fullName") or "Unnamed Lead"
+            company = lead.get("company") or lead.get("companyName") or "—"
+            val = lead.get("value") or lead.get("budget") or lead.get("estimatedValue") or 0
+            val_str = val if isinstance(val, str) and ("₹" in val or "$" in val) else _format_inr(_parse_money(val))
+            status = str(lead.get("status") or "NEW").replace("_", " ").title()
+
+            row = QFrame()
+            row.setStyleSheet("QFrame { background: rgba(255,255,255,0.04); border-radius: 8px; border: none; }")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 8, 10, 8)
+            nl = QLabel(str(name))
+            nl.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+            nl.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
+            rl.addWidget(nl, 2)
+
+            cl = QLabel(str(company))
+            cl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent; border: none;")
+            rl.addWidget(cl, 2)
+
+            vl = QLabel(val_str)
+            vl.setStyleSheet("color: #22C55E; font-weight: bold; font-size: 11px; background: transparent; border: none;")
+            rl.addWidget(vl, 1)
+
+            sl = QLabel(status)
+            sl.setStyleSheet("color: #60A5FA; font-size: 11px; background: transparent; border: none;")
+            rl.addWidget(sl, 1)
+            self.recent_leads_layout.addWidget(row)
 
     def _build_upcoming_tasks(self) -> QFrame:
         frame = QFrame()
@@ -389,33 +534,57 @@ class DashboardView(QFrame):
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 12, 12, 12)
-        title = QLabel("⚡  Upcoming Tasks")
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        title = QLabel("⏱️  Upcoming Follow-ups")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
-        layout.addWidget(title)
-        layout.addSpacing(8)
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
+        hdr.addWidget(title)
+        hdr.addStretch()
+        view_btn = QPushButton("Open →")
+        view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        view_btn.setStyleSheet("QPushButton { background: transparent; color: #60A5FA; border: none; font-size: 11px; }")
+        view_btn.clicked.connect(lambda: self.navigate_requested.emit("tasks"))
+        hdr.addWidget(view_btn)
+        layout.addLayout(hdr)
 
-        tasks = [
-            ("Follow up with Aditya Sharma", "Today, 3:00 PM"),
-            ("Send proposal to Priya Patel", "Tomorrow, 10:00 AM"),
-            ("Review Vikram Malhotra quote", "Tomorrow, 2:00 PM"),
-            ("Team standup call", "Mon, 9:00 AM"),
-        ]
-        for task, due in tasks:
-            row = QFrame()
-            row.setStyleSheet("background: rgba(255,255,255,0.03); border-radius: 6px; padding: 6px;")
-            rl = QVBoxLayout(row)
-            rl.setContentsMargins(8, 4, 8, 4)
-            rl.addWidget(QLabel(f"<span style='color:#E2E8F0;font-size:11px'>{task}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#64748B;font-size:10px'>{due}</span>"))
-            layout.addWidget(row)
-
+        self.tasks_list_layout = QVBoxLayout()
+        self.tasks_list_layout.setSpacing(6)
+        layout.addLayout(self.tasks_list_layout)
+        layout.addStretch()
         return frame
+
+    def _render_upcoming_tasks(self, tasks: list):
+        while self.tasks_list_layout.count():
+            item = self.tasks_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not tasks:
+            empty = QLabel("No pending follow-ups.")
+            empty.setStyleSheet("color: #64748B; background: transparent; border: none;")
+            self.tasks_list_layout.addWidget(empty)
+            return
+        for t in tasks[:4]:
+            title = t.get("purpose") or t.get("title") or "Follow-up"
+            due = str(t.get("dueAt") or t.get("scheduledDate") or "Scheduled")[:16].replace("T", " ")
+            row = QFrame()
+            row.setStyleSheet("QFrame { background: rgba(255,255,255,0.04); border-radius: 8px; border: none; }")
+            rl = QVBoxLayout(row)
+            rl.setContentsMargins(10, 8, 10, 8)
+            rl.setSpacing(2)
+            tl = QLabel(str(title))
+            tl.setStyleSheet("color: #E2E8F0; font-size: 11px; font-weight: bold; background: transparent; border: none;")
+            tl.setWordWrap(True)
+            dl = QLabel(due)
+            dl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; border: none;")
+            rl.addWidget(tl)
+            rl.addWidget(dl)
+            self.tasks_list_layout.addWidget(row)
 
     def _build_quick_actions(self) -> QFrame:
         frame = QFrame()
@@ -424,68 +593,74 @@ class DashboardView(QFrame):
                 background: #1A2332;
                 border-radius: 12px;
                 border: 1px solid #2A3A5C;
-                padding: 12px;
             }
         """)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         title = QLabel("⚡  Quick Actions")
         title.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #E2E8F0; background: transparent;")
+        title.setStyleSheet("color: #E2E8F0; background: transparent; border: none;")
         layout.addWidget(title)
-        layout.addSpacing(12)
 
         actions = [
             ("➕", "New Lead", self._action_new_lead),
             ("📋", "New Quotation", self._action_new_quotation),
-            ("📞", "Log Call", self._action_log_call),
-            ("📊", "Generate Report", self._action_generate_report),
+            ("🎯", "Goals & Targets", lambda: self.navigate_requested.emit("goals")),
+            ("📈", "Reports & Analytics", lambda: self.navigate_requested.emit("reports")),
         ]
         for icon, label, handler in actions:
             btn = QPushButton(f"{icon}  {label}")
-            btn.setFont(QFont("Segoe UI", 10))
+            btn.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet("""
                 QPushButton {
-                    background: rgba(59,130,246,0.15);
+                    background: rgba(59,130,246,0.16);
                     color: #60A5FA;
-                    border: 1px solid rgba(59,130,246,0.3);
-                    border-radius: 6px;
-                    padding: 8px;
+                    border: 1px solid rgba(59,130,246,0.35);
+                    border-radius: 8px;
+                    padding: 9px 12px;
                     text-align: left;
                 }
-                QPushButton:hover { background: rgba(59,130,246,0.25); }
+                QPushButton:hover { background: rgba(59,130,246,0.28); color: #FFFFFF; }
             """)
             btn.clicked.connect(handler)
             layout.addWidget(btn)
 
+        layout.addStretch()
         return frame
 
     def _action_new_lead(self):
         try:
             from .views_leads import _LeadFormDialog
             dlg = _LeadFormDialog("➕  New Lead", self)
-            dlg.exec()
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                lead = dlg.get_data()
+                if self.api_client and getattr(self.api_client, "is_live", False):
+                    res = self.api_client.create_lead_sync({
+                        "name": lead.get("name"),
+                        "company": lead.get("company"),
+                        "email": lead.get("email"),
+                        "phone": lead.get("phone"),
+                        "status": str(lead.get("status", "NEW")).upper().replace(" ", "_"),
+                        "source": lead.get("source"),
+                    })
+                    if res.success:
+                        self.refresh()
+                        QMessageBox.information(self, "Lead Created", f"Saved lead '{lead.get('name')}' to cloud.")
+                        return
+                QMessageBox.information(self, "Lead Created", f"Created lead '{lead.get('name')}' locally.")
         except Exception as e:
-            from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "New Lead", f"Could not open lead form: {e}")
 
     def _action_new_quotation(self):
         try:
             from .views_create_quotation import CreateQuotationDialog
             dlg = CreateQuotationDialog(self)
-            dlg.exec()
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.refresh()
         except Exception as e:
-            from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "New Quotation", f"Could not open quotation builder: {e}")
-
-    def _action_log_call(self):
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Log Call", "Call logged with telemetry recording. Ready for real-time CRM telephony sync.")
-
-    def _action_generate_report(self):
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Generate Report", "Executive KPI report generated and queued for export.")
 
     def _start_refresh_timer(self):
         self.timer = QTimer(self)
@@ -499,8 +674,90 @@ class DashboardView(QFrame):
 
     def refresh(self):
         self.refreshed.emit()
-        # Simulate data refresh
-        self.sync_indicator.setText("⟳ Syncing...")
-        self.sync_indicator.setStyleSheet("color: #F59E0B; background: transparent;")
-        QTimer.singleShot(1500, lambda: self.sync_indicator.setText("● Online"))
-        QTimer.singleShot(1500, lambda: self.sync_indicator.setStyleSheet("color: #22C55E; background: transparent;"))
+        if self._is_loading:
+            return
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            self.sync_indicator.setText("● Offline / Demo")
+            self.sync_indicator.setStyleSheet("color: #94A3B8; background: transparent; border: none;")
+            return
+
+        self._is_loading = True
+        self.sync_indicator.setText("⟳ Syncing Live...")
+        self.sync_indicator.setStyleSheet("color: #F59E0B; background: transparent; border: none;")
+
+        def _worker():
+            bundle = self.api_client.fetch_dashboard_bundle_sync()
+            self._signals.bundle_loaded.emit(bundle)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_live_bundle(self, bundle: dict):
+        self._is_loading = False
+        if not bundle.get("online"):
+            self.sync_indicator.setText("● Offline Fallback")
+            self.sync_indicator.setStyleSheet("color: #F59E0B; background: transparent; border: none;")
+            return
+
+        self.sync_indicator.setText("● Live Cloud")
+        self.sync_indicator.setStyleSheet("color: #22C55E; background: transparent; border: none;")
+
+        leads = bundle.get("leads") or []
+        deals = bundle.get("deals") or []
+        quotes = bundle.get("quotations") or []
+        tasks = bundle.get("tasks") or []
+
+        total_leads = len(leads)
+        pipeline_val = sum(
+            _parse_money(d.get("value") or d.get("amount") or d.get("expectedValue"))
+            for d in deals
+        ) or sum(
+            _parse_money(l.get("value") or l.get("estimatedValue") or l.get("budget"))
+            for l in leads
+        )
+        won_deals = [
+            d for d in deals
+            if str(d.get("stage") or d.get("status") or "").upper() in ("WON", "CLOSED_WON", "CLOSED WON")
+        ]
+        won_val = sum(_parse_money(d.get("value") or d.get("amount")) for d in won_deals)
+
+        self.kpi_cards[0].set_value(f"{total_leads:,}", "Live leads", True)
+        self.kpi_cards[1].set_value(_format_inr(pipeline_val), f"{len(deals)} deals", True)
+        self.kpi_cards[2].set_value(f"{len(quotes):,}", "Total quotes", True)
+        self.kpi_cards[3].set_value(_format_inr(won_val), f"{len(won_deals)} won", True)
+
+        # Update stage bar chart
+        stage_counts = [0, 0, 0, 0]
+        for l in leads:
+            st = str(l.get("status") or "").upper()
+            if st in ("NEW", "NEW_LEAD", "NEW LEAD"):
+                stage_counts[0] += 1
+            elif st in ("QUALIFIED", "CONTACTED", "FOLLOW_UP"):
+                stage_counts[1] += 1
+            elif st in ("PROPOSAL", "NEGOTIATION", "PROSPECTING"):
+                stage_counts[2] += 1
+            elif st in ("WON", "CLOSED_WON", "CLOSED WON"):
+                stage_counts[3] += 1
+        for idx, count in enumerate(stage_counts):
+            self.bar_set.replace(idx, count)
+        self._bar_axis_y.setRange(0, max(max(stage_counts), 4) + 1)
+
+        # Update pie sources
+        src_counts: dict[str, int] = {}
+        for l in leads:
+            src = str(l.get("source") or "Direct").strip() or "Direct"
+            src_counts[src] = src_counts.get(src, 0) + 1
+        if src_counts:
+            self.pie_series.clear()
+            palette = ["#3B82F6", "#8B5CF6", "#22C55E", "#F59E0B", "#EC4899"]
+            for i, (src_name, cnt) in enumerate(sorted(src_counts.items(), key=lambda kv: -kv[1])[:5]):
+                sl = self.pie_series.append(src_name, cnt)
+                sl.setBrush(QColor(palette[i % len(palette)]))
+                sl.setLabelColor(QColor("#CBD5E1"))
+
+        # Update recent leads & tasks lists
+        self._render_recent_leads(leads)
+        self._render_upcoming_tasks(tasks)
+
+        main_win = self.window()
+        if hasattr(main_win, "show_backend_toast"):
+            main_win.show_backend_toast(f"Dashboard synced ({total_leads} leads, {len(deals)} deals)")

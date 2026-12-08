@@ -2,7 +2,7 @@
 views_reports.py — DAS CRM Reports & Analytics View
 Charts, KPI breakdown, exportable reports.
 """
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QColor, QPainter
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QGridLayout,
@@ -11,9 +11,14 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QMessageBox)
 from PyQt6.QtCharts import (
     QChartView, QLineSeries, QBarSeries, QBarSet,
-    QPieSeries, QChart, QValueAxis, QCategoryAxis
+    QPieSeries, QChart, QValueAxis, QBarCategoryAxis
 )
 from datetime import datetime, timedelta
+import threading
+
+
+class _ReportsSignals(QObject):
+    loaded = pyqtSignal(dict)
 
 
 class ReportsView(QFrame):
@@ -24,6 +29,9 @@ class ReportsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _ReportsSignals()
+        self._signals.loaded.connect(self._on_bundle_loaded)
+        self._kpi_val_labels = []
         self._setup_ui()
 
     def _setup_ui(self):
@@ -152,6 +160,7 @@ class ReportsView(QFrame):
         val = QLabel(value)
         val.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
         val.setStyleSheet(f"color: {color}; background: transparent;")
+        self._kpi_val_labels.append(val)
         layout.addWidget(val)
         lbl = QLabel(label)
         lbl.setFont(QFont("Segoe UI", 10))
@@ -162,6 +171,7 @@ class ReportsView(QFrame):
 
     def _build_trend_chart(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(260)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332; border-radius: 12px;
@@ -193,14 +203,29 @@ class ReportsView(QFrame):
         chart.legend().hide()
         chart.setAnimationOptions(QChart.AnimationOption.SeriesAnimations)
 
+        ax_x = QBarCategoryAxis()
+        ax_x.append(months)
+        ax_x.setLabelsColor(QColor("#94A3B8"))
+        ax_x.setGridLineColor(QColor("#243247"))
+        chart.addAxis(ax_x, Qt.AlignmentFlag.AlignBottom)
+        series.attachAxis(ax_x)
+
+        ax_y = QValueAxis()
+        ax_y.setLabelsColor(QColor("#94A3B8"))
+        ax_y.setGridLineColor(QColor("#243247"))
+        chart.addAxis(ax_y, Qt.AlignmentFlag.AlignLeft)
+        series.attachAxis(ax_y)
+
         view = QChartView(chart)
+        view.setMinimumHeight(200)
         view.setRenderHint(QPainter.RenderHint.Antialiasing)
         view.setStyleSheet("background: transparent; border: none;")
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         return frame
 
     def _build_stage_chart(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(260)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332; border-radius: 12px;
@@ -230,14 +255,30 @@ class ReportsView(QFrame):
         chart.setBackgroundBrush(QColor("transparent"))
         chart.legend().hide()
 
+        ax_x = QBarCategoryAxis()
+        ax_x.append(stages)
+        ax_x.setLabelsColor(QColor("#94A3B8"))
+        ax_x.setGridLineColor(QColor("#243247"))
+        chart.addAxis(ax_x, Qt.AlignmentFlag.AlignBottom)
+        series.attachAxis(ax_x)
+
+        ax_y = QValueAxis()
+        ax_y.setLabelsColor(QColor("#94A3B8"))
+        ax_y.setGridLineColor(QColor("#243247"))
+        ax_y.setLabelFormat("%d")
+        chart.addAxis(ax_y, Qt.AlignmentFlag.AlignLeft)
+        series.attachAxis(ax_y)
+
         view = QChartView(chart)
+        view.setMinimumHeight(200)
         view.setRenderHint(QPainter.RenderHint.Antialiasing)
         view.setStyleSheet("background: transparent; border: none;")
-        layout.addWidget(view)
+        layout.addWidget(view, 1)
         return frame
 
     def _build_rep_table(self) -> QFrame:
         frame = QFrame()
+        frame.setMinimumHeight(260)
         frame.setStyleSheet("""
             QFrame {
                 background: #1A2332; border-radius: 12px;
@@ -253,6 +294,8 @@ class ReportsView(QFrame):
         layout.addSpacing(8)
 
         table = QTableWidget()
+        self.rep_table = table
+        table.setMinimumHeight(220)
         table.setColumnCount(5)
         table.setHorizontalHeaderLabels(["Rep", "Leads", "Deals Won", "Revenue", "Win Rate"])
         table.horizontalHeader().setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
@@ -295,6 +338,45 @@ class ReportsView(QFrame):
 
         layout.addWidget(table)
         return frame
+
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            bundle = self.api_client.fetch_dashboard_bundle_sync()
+            self._signals.loaded.emit(bundle)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_bundle_loaded(self, bundle: dict):
+        if not bundle.get("online"):
+            return
+        leads = bundle.get("leads") or []
+        deals = bundle.get("deals") or []
+        quotes = bundle.get("quotations") or []
+        won = [d for d in deals if str(d.get("stage") or "").upper() in ("WON", "CLOSED_WON", "CLOSED WON")]
+
+        def _num(v):
+            try:
+                return float(str(v or 0).replace("₹", "").replace(",", "") or 0)
+            except ValueError:
+                return 0.0
+
+        pipe = sum(_num(d.get("value") or d.get("amount")) for d in deals)
+        rev = sum(_num(d.get("value") or d.get("amount")) for d in won)
+        win_rate = f"{(len(won) / max(len(deals), 1) * 100):.1f}%"
+        updates = [
+            f"{len(leads):,}",
+            f"₹{pipe / 100000:.1f}L",
+            f"₹{rev / 100000:.1f}L",
+            f"{len(quotes):,}",
+            win_rate,
+            "4.2 days",
+        ]
+        for lbl, txt in zip(self._kpi_val_labels, updates):
+            lbl.setText(txt)
 
     def _set_item_color(self, item: QTableWidgetItem, col: int):
         colors = ["#60A5FA", "#94A3B8", "#22C55E", "#22C55E", "#A855F7"]

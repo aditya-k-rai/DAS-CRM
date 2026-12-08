@@ -2,7 +2,12 @@
 views_products.py — DAS CRM Products & Catalog View
 Product management, catalog, pricing tiers.
 """
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QObject
+import threading
+
+
+class _ProductsSignals(QObject):
+    loaded = pyqtSignal(list)
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
@@ -40,6 +45,8 @@ class ProductsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _ProductsSignals()
+        self._signals.loaded.connect(self._on_loaded)
         self.products = list(self.SAMPLE_PRODUCTS)
         self._setup_ui()
         self._populate_table()
@@ -63,10 +70,10 @@ class ProductsView(QFrame):
         hl.addWidget(title)
         hl.addStretch()
 
-        count = QLabel(f"{len(self.products)} products")
-        count.setFont(QFont("Segoe UI", 11))
-        count.setStyleSheet("color: #94A3B8; background: transparent;")
-        hl.addWidget(count)
+        self.count_lbl = QLabel(f"{len(self.products)} products")
+        self.count_lbl.setFont(QFont("Segoe UI", 11))
+        self.count_lbl.setStyleSheet("color: #94A3B8; background: transparent;")
+        hl.addWidget(self.count_lbl)
 
         add_btn = QPushButton("➕  Add Product")
         add_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
@@ -115,13 +122,42 @@ class ProductsView(QFrame):
         """)
         layout.addWidget(self.table)
 
+    def refresh(self):
+        self.refreshed.emit()
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
+            return
+
+        def _worker():
+            res = self.api_client.fetch_products_sync()
+            if res.success and isinstance(res.data, list):
+                normalized = []
+                for idx, p in enumerate(res.data):
+                    price = p.get("price") or p.get("unitPrice") or 0
+                    normalized.append({
+                        "id": str(p.get("id") or f"prod-{idx}"),
+                        "name": p.get("name") or "Product",
+                        "sku": p.get("sku") or p.get("code") or "—",
+                        "price": price if isinstance(price, str) else f"₹{int(float(price or 0)):,}",
+                        "unit": p.get("unit") or "Per Unit",
+                        "category": p.get("category") or "General",
+                        "stock": str(p.get("stock") or "∞"),
+                        "status": "Active" if p.get("isActive", True) else "Inactive",
+                    })
+                self._signals.loaded.emit(normalized)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_loaded(self, products: list):
+        self.products = products
+        self._populate_table()
+
     def _populate_table(self):
         self.table.setRowCount(len(self.products))
         for row, prod in enumerate(self.products):
             data = [prod["name"], prod["sku"], prod["price"],
                     prod["unit"], prod["category"], prod["status"]]
             for col, val in enumerate(data):
-                item = QTableWidgetItem(val)
+                item = QTableWidgetItem(str(val))
                 item.setFont(QFont("Segoe UI", 10))
                 if col == 0:
                     item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
@@ -130,12 +166,25 @@ class ProductsView(QFrame):
                     color = "#22C55E" if val == "Active" else "#EF4444"
                     item.setForeground(QColor(color))
                 self.table.setItem(row, col, item)
+        self.count_lbl.setText(f"{len(self.products)} products")
 
     def _add_product(self):
         dlg = _ProductFormDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             prod = dlg.get_data()
             prod["id"] = str(len(self.products) + 1)
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                try:
+                    num_price = float(str(prod.get("price") or "0").replace("₹", "").replace(",", "") or 0)
+                except ValueError:
+                    num_price = 0
+                self.api_client.create_product_sync({
+                    "name": prod.get("name"),
+                    "sku": prod.get("sku"),
+                    "price": num_price,
+                    "unit": prod.get("unit"),
+                    "category": prod.get("category"),
+                })
             self.products.insert(0, prod)
             self._populate_table()
 

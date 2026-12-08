@@ -3,7 +3,7 @@ views_goals.py — DAS CRM Goals & Target Management View
 Real-time Quota Pacing, Team Leaderboard, Daily Call/WA Targets, and Activity Drilldown.
 Full 1:1 Parity with Web EmployeeRoleDashboard and Mobile SalesGoalsScreen.
 """
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QDate
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QDate, QObject
 from PyQt6.QtGui import QFont, QColor, QBrush
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton,
@@ -11,8 +11,11 @@ from PyQt6.QtWidgets import (
     QDialog, QComboBox, QLineEdit, QProgressBar, QMessageBox, QGridLayout
 )
 from datetime import datetime
-import asyncio
 import threading
+
+
+class _GoalsSignals(QObject):
+    bundle_loaded = pyqtSignal(dict)
 
 
 # ─── DEFAULT TEAM REP DATA ───────────────────────────────────────────────────
@@ -340,6 +343,8 @@ class GoalsTargetsView(QFrame):
         super().__init__(parent)
         self.api_client = api_client
         self.sync_engine = sync_engine
+        self._signals = _GoalsSignals()
+        self._signals.bundle_loaded.connect(self._on_bundle_loaded)
 
         self.reps_data = list(FALLBACK_REPS)
         self.targets = {"calls": 50, "wa": 30, "revenue": 500000, "meetings": 10}
@@ -749,35 +754,96 @@ class GoalsTargetsView(QFrame):
             lbl.setText(val)
 
     def refresh(self):
-        """Asynchronously load live data from backend api_client."""
+        """Asynchronously load live data from backend api_client via Qt signal."""
         self.refreshed.emit()
         self._update_table()
 
-        if not self.api_client:
+        if not self.api_client or not getattr(self.api_client, "is_live", False):
             return
 
         def _fetch_worker():
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-
-                leads_resp = loop.run_until_complete(self.api_client.get_leads())
-                deals_resp = loop.run_until_complete(self.api_client.get_deals())
-                tasks_resp = loop.run_until_complete(self.api_client.get_tasks())
-                quotes_resp = loop.run_until_complete(self.api_client.get_quotations())
-
-                loop.close()
-
-                # Process leads and deals if returned
-                if leads_resp and leads_resp.success and isinstance(leads_resp.data, list):
-                    leads = leads_resp.data
-                    won_leads = [l for l in leads if str(l.get("status", "")).upper() in ("WON", "CLOSED_WON", "DEAL_WON")]
-                    if won_leads and len(self.reps_data) > 0:
-                        # Distribute among reps
-                        self.reps_data[0]["dealsWon"] = max(self.reps_data[0]["dealsWon"], len(won_leads))
-
-                QTimer.singleShot(0, self._update_table)
+                bundle = self.api_client.fetch_dashboard_bundle_sync()
+                goals_r = self.api_client.fetch_goals_sync()
+                users_r = self.api_client.fetch_users_sync()
+                bundle["goals"] = goals_r.data if (goals_r.success and isinstance(goals_r.data, list)) else []
+                bundle["users"] = users_r.data if (users_r.success and isinstance(users_r.data, list)) else []
+                self._signals.bundle_loaded.emit(bundle)
             except Exception:
                 pass
 
         threading.Thread(target=_fetch_worker, daemon=True).start()
+
+    def _on_bundle_loaded(self, bundle: dict):
+        if not bundle.get("online"):
+            return
+        leads = bundle.get("leads") or []
+        deals = bundle.get("deals") or []
+        tasks = bundle.get("tasks") or []
+        quotes = bundle.get("quotations") or []
+        users = bundle.get("users") or []
+
+        rep_map: dict[str, dict] = {}
+        for u in users:
+            uid = str(u.get("id") or "")
+            name = u.get("name") or f"{u.get('firstName', '')} {u.get('lastName', '')}".strip() or u.get("email", "Rep")
+            if not name:
+                continue
+            parts = name.split()
+            initials = "".join(p[0].upper() for p in parts[:2]) or "SR"
+            rep_map[uid or name] = {
+                "id": uid or name,
+                "name": name,
+                "role": str(u.get("role", {}).get("name") if isinstance(u.get("role"), dict) else u.get("role") or "SALES_EXEC"),
+                "avatar": initials,
+                "callsDone": 0,
+                "callsTarget": self.targets["calls"],
+                "waDone": 0,
+                "waTarget": self.targets["wa"],
+                "quotesSent": 0,
+                "dealsWon": 0,
+                "revenue": 0,
+                "revenueTarget": self.targets["revenue"],
+                "meetingsHeld": 0,
+                "meetingsTarget": self.targets["meetings"],
+                "status": "ON TRACK",
+            }
+
+        if rep_map:
+            for l in leads:
+                rep_id = str(l.get("assignedToId") or l.get("assignedTo", {}).get("id") if isinstance(l.get("assignedTo"), dict) else "")
+                rec = rep_map.get(rep_id) or next(iter(rep_map.values()))
+                st = str(l.get("status") or "").upper()
+                if st in ("WON", "CLOSED_WON", "DEAL_WON"):
+                    rec["dealsWon"] += 1
+                if l.get("lastCalledAt") or st not in ("NEW", "NEW_LEAD"):
+                    rec["callsDone"] += 1
+            for d in deals:
+                st = str(d.get("stage") or d.get("status") or "").upper()
+                if st in ("WON", "CLOSED_WON"):
+                    val = d.get("value") or d.get("amount") or 0
+                    try:
+                        amt = int(float(str(val).replace("₹", "").replace(",", "") or 0))
+                    except ValueError:
+                        amt = 0
+                    rec = next(iter(rep_map.values()))
+                    rec["revenue"] += amt
+            for q in quotes:
+                rec = next(iter(rep_map.values()))
+                rec["quotesSent"] += 1
+            for t in tasks:
+                ch = str(t.get("channel") or "").upper()
+                rec = next(iter(rep_map.values()))
+                if "WHATSAPP" in ch:
+                    rec["waDone"] += 1
+                elif "MEETING" in ch:
+                    rec["meetingsHeld"] += 1
+            self.reps_data = list(rep_map.values())
+        elif leads and self.reps_data:
+            won_leads = [l for l in leads if str(l.get("status", "")).upper() in ("WON", "CLOSED_WON", "DEAL_WON")]
+            self.reps_data[0]["dealsWon"] = max(self.reps_data[0]["dealsWon"], len(won_leads))
+
+        self._update_table()
+
+
+GoalsView = GoalsTargetsView

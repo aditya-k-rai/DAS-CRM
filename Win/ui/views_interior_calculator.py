@@ -27,8 +27,10 @@ class InteriorCalculatorView(QFrame):
         {"id": "lead-003", "name": "Ananya Deshmukh", "phone": "+91 98190 33412", "property": "Penthouse", "budget": "₹45,00,000", "status": "In Design"},
     ]
 
-    def __init__(self, parent=None):
+    def __init__(self, api_client=None, sync_engine=None, parent=None, **kwargs):
         super().__init__(parent)
+        self.api_client = api_client
+        self.sync_engine = sync_engine
         self.setStyleSheet("background: #0D1117; border: none;")
         self._selected_lead = self.SAMPLE_LEADS[0]
         self._active_room_idx = 0
