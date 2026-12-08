@@ -10,6 +10,26 @@ export class AttendanceService {
   constructor(private prisma: PrismaService) {}
 
   /**
+   * Returns a UTC midnight Date corresponding to the current calendar date in Asia/Kolkata (IST),
+   * so PostgreSQL `@db.Date` consistently stores today's Indian calendar day regardless of server TZ.
+   */
+  private getTodayDateIST(): Date {
+    const istDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    return new Date(`${istDateStr}T00:00:00.000Z`);
+  }
+
+  private getUtcMonthRange(month?: number, year?: number) {
+    const now = new Date();
+    const istDateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const [istY, istM] = istDateStr.split('-').map((n) => parseInt(n, 10));
+    const m = month ?? istM;
+    const y = year ?? istY;
+    const startDate = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
+    const endDate = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+    return { startDate, endDate, month: m, year: y };
+  }
+
+  /**
    * Record punch in/out with comprehensive database persistence,
    * working hours computation, geo-tagging, and selfie metadata.
    */
@@ -18,8 +38,7 @@ export class AttendanceService {
     userId: string,
     body: { type: 'IN' | 'OUT'; location?: string; image?: string; notes?: string },
   ) {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = this.getTodayDateIST();
 
     const now = new Date();
     const isOut = body.type === 'OUT';
@@ -122,8 +141,7 @@ export class AttendanceService {
    * Get today's attendance status for the user from the database.
    */
   async getTodayStatus(organizationId: string, userId: string) {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const today = this.getTodayDateIST();
 
     const record = await this.prisma.employeeAttendance.findUnique({
       where: {
@@ -166,11 +184,7 @@ export class AttendanceService {
   }
 
   async getMyAttendance(userId: string, month?: number, year?: number) {
-    const now = new Date();
-    const m = month ?? now.getMonth() + 1;
-    const y = year ?? now.getFullYear();
-    const startDate = new Date(y, m - 1, 1);
-    const endDate = new Date(y, m, 0, 23, 59, 59, 999);
+    const { startDate, endDate } = this.getUtcMonthRange(month, year);
 
     return this.prisma.employeeAttendance.findMany({
       where: { userId, date: { gte: startDate, lte: endDate } },
@@ -191,11 +205,7 @@ export class AttendanceService {
     });
     const memberIds = members.map((m) => m.id);
 
-    const now = new Date();
-    const mo = month ?? now.getMonth() + 1;
-    const yr = year ?? now.getFullYear();
-    const startDate = new Date(yr, mo - 1, 1);
-    const endDate = new Date(yr, mo, 0, 23, 59, 59, 999);
+    const { startDate, endDate } = this.getUtcMonthRange(month, year);
 
     const attendance = await this.prisma.employeeAttendance.findMany({
       where: {
@@ -218,11 +228,7 @@ export class AttendanceService {
     year?: number,
     userId?: string,
   ) {
-    const now = new Date();
-    const mo = month ?? now.getMonth() + 1;
-    const yr = year ?? now.getFullYear();
-    const startDate = new Date(yr, mo - 1, 1);
-    const endDate = new Date(yr, mo, 0, 23, 59, 59, 999);
+    const { startDate, endDate } = this.getUtcMonthRange(month, year);
 
     return this.prisma.employeeAttendance.findMany({
       where: {
@@ -256,8 +262,10 @@ export class AttendanceService {
       notes?: string;
     },
   ) {
-    const date = new Date(dto.date);
-    date.setHours(0, 0, 0, 0);
+    const rawDateStr = typeof dto.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(dto.date)
+      ? dto.date.slice(0, 10)
+      : new Date(dto.date).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const date = new Date(`${rawDateStr}T00:00:00.000Z`);
 
     let status = (dto.status || 'PRESENT').toUpperCase();
     if (status === 'LEAVE') status = 'ON_LEAVE';
@@ -318,8 +326,7 @@ export class AttendanceService {
     month: number,
     year: number,
   ) {
-    const startDate = new Date(year, month - 1, 1);
-    const endDate = new Date(year, month, 0, 23, 59, 59, 999);
+    const { startDate, endDate } = this.getUtcMonthRange(month, year);
 
     const records = await this.prisma.employeeAttendance.findMany({
       where: { organizationId, userId, date: { gte: startDate, lte: endDate } },

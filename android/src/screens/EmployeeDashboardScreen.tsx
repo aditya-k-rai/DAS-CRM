@@ -43,6 +43,7 @@ import { useModuleAccessStore } from '../store/moduleAccessStore';
 import { productCatalogService, CatalogProductItem } from '../services/productCatalogService';
 import ProductImage from '../components/ProductImage';
 import { SalesGoalsScreen } from './SalesGoalsScreen';
+import AttendanceScreen from './AttendanceScreen';
 import { ENTERPRISE_SEED_LEADS, ENTERPRISE_SEED_TASKS } from '../data/enterpriseSeedData';
 import { toDateKey } from '../services/dateUtils';
 
@@ -130,6 +131,27 @@ export default function EmployeeDashboardScreen({ navigation, onNavigateToAttend
   const [activeCallLead, setActiveCallLead] = useState<{ id: string; name: string; phone: string } | null>(null);
   const [drilldownModalOpen, setDrilldownModalOpen] = useState(false);
   const [goalsHubOpen, setGoalsHubOpen] = useState(false);
+  const [attendanceModalOpen, setAttendanceModalOpen] = useState(false);
+  const [todayAttendance, setTodayAttendance] = useState<{
+    punchedIn: boolean;
+    punchedOut: boolean;
+    hasCheckIn: boolean;
+    hasCheckOut: boolean;
+    checkInTime: string | null;
+    checkOutTime: string | null;
+    workingHours: number;
+    inLocation: string | null;
+  }>({
+    punchedIn: false,
+    punchedOut: false,
+    hasCheckIn: false,
+    hasCheckOut: false,
+    checkInTime: null,
+    checkOutTime: null,
+    workingHours: 0,
+    inLocation: null,
+  });
+  const [monthPresentCount, setMonthPresentCount] = useState<number>(0);
   const [productDetailOpen, setProductDetailOpen] = useState<ProductItem | null>(null);
   const [pdfShareTarget, setPdfShareTarget] = useState<PdfItem | null>(null);
 
@@ -183,14 +205,35 @@ export default function EmployeeDashboardScreen({ navigation, onNavigateToAttend
     try {
       setLoading(true);
       const token = useAuthStore.getState().token;
-      let [items, prods, tasks, todayLogs, quotesData, activitiesData] = await Promise.all([
+      const now = new Date();
+      let [items, prods, tasks, todayLogs, quotesData, activitiesData, attToday, attMonth] = await Promise.all([
         apiService.getLeads(token),
         productCatalogService.getProducts(),
         followUpSyncEngine.loadAllFollowUps(token, currentUser, []),
         callSyncEngine.getTodayRawLogs(),
         apiService.getQuotations(token).catch(() => []),
         apiService.getActivities(token, 200).catch(() => []),
+        apiService.getAttendanceTodayStatus(token, userId).catch(() => null),
+        apiService.getUserAttendance(token, userId, now.getMonth() + 1, now.getFullYear()).catch(() => []),
       ]);
+      if (attToday) {
+        setTodayAttendance({
+          punchedIn: Boolean(attToday.punchedIn),
+          punchedOut: Boolean(attToday.punchedOut || attToday.hasCheckOut),
+          hasCheckIn: Boolean(attToday.hasCheckIn || attToday.checkIn),
+          hasCheckOut: Boolean(attToday.hasCheckOut || attToday.checkOut),
+          checkInTime: attToday.checkIn ? new Date(attToday.checkIn).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null,
+          checkOutTime: attToday.checkOut ? new Date(attToday.checkOut).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null,
+          workingHours: Number(attToday.workingHours || 0),
+          inLocation: attToday.inLocation || null,
+        });
+      }
+      if (Array.isArray(attMonth)) {
+        const presentDays = attMonth.filter((r: any) =>
+          ['PRESENT', 'WORK_FROM_HOME', 'LATE'].includes(String(r?.status || '').toUpperCase())
+        ).length;
+        setMonthPresentCount(presentDays);
+      }
       if (!Array.isArray(items)) {
         items = [];
       }
@@ -228,6 +271,28 @@ export default function EmployeeDashboardScreen({ navigation, onNavigateToAttend
   useEffect(() => {
     syncDashboardData();
   }, [syncDashboardData]);
+
+  useEffect(() => {
+    if (!navigation?.addListener) return;
+    const unsub = navigation.addListener('focus', () => {
+      syncDashboardData();
+    });
+    return unsub;
+  }, [navigation, syncDashboardData]);
+
+  const handleOpenAttendanceSection = useCallback(() => {
+    if (navigation?.navigate) {
+      try {
+        navigation.navigate('Attendance', { initialTab: 'MARK' });
+        return;
+      } catch (_) {}
+    }
+    if (onNavigateToAttendance) {
+      onNavigateToAttendance();
+      return;
+    }
+    setAttendanceModalOpen(true);
+  }, [navigation, onNavigateToAttendance]);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -1441,15 +1506,48 @@ export default function EmployeeDashboardScreen({ navigation, onNavigateToAttend
         {/* ── 7. Attendance Status ───────────────────────────────────────────── */}
         {attendancePerm.active && (
           <View style={[styles.cardBox, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <View>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <View style={{ flex: 1 }}>
                 <Text style={[styles.cardTitle, { color: colors.text }]}>⏱️ Attendance</Text>
                 <Text style={[styles.cardSub, { color: colors.textMuted }]}>
-                  Daily punch: <Text style={{ color: '#34d399', fontWeight: '800' }}>Active & Clocked In</Text>
+                  Today:{' '}
+                  {todayAttendance.hasCheckOut ? (
+                    <Text style={{ color: '#38bdf8', fontWeight: '800' }}>
+                      ✅ Completed ({todayAttendance.workingHours}h • {todayAttendance.checkInTime || '—'} – {todayAttendance.checkOutTime || '—'})
+                    </Text>
+                  ) : todayAttendance.punchedIn ? (
+                    <Text style={{ color: '#34d399', fontWeight: '800' }}>
+                      🟢 Clocked In ({todayAttendance.checkInTime || 'Active'})
+                    </Text>
+                  ) : (
+                    <Text style={{ color: '#fbbf24', fontWeight: '800' }}>
+                      ⏳ Not Punched In Yet
+                    </Text>
+                  )}
+                </Text>
+                <Text style={{ fontSize: 9, color: colors.textMuted, marginTop: 2, fontWeight: '600' }}>
+                  This month: {monthPresentCount} day{monthPresentCount === 1 ? '' : 's'} present • In-app selfie &amp; GPS check-in
                 </Text>
               </View>
-              <TouchableOpacity style={styles.actionBtn} onPress={onNavigateToAttendance} activeOpacity={0.8}>
-                <Text style={styles.actionBtnText}>Mark Attendance →</Text>
+              <TouchableOpacity
+                style={[
+                  styles.actionBtn,
+                  !todayAttendance.hasCheckIn
+                    ? { backgroundColor: '#16a34a' }
+                    : todayAttendance.punchedIn
+                      ? { backgroundColor: '#ef4444' }
+                      : { backgroundColor: '#4f46e5' },
+                ]}
+                onPress={handleOpenAttendanceSection}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.actionBtnText}>
+                  {todayAttendance.hasCheckOut
+                    ? '📅 View Log →'
+                    : todayAttendance.punchedIn
+                      ? '📷 Punch Out →'
+                      : '📷 Punch In →'}
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1589,6 +1687,25 @@ export default function EmployeeDashboardScreen({ navigation, onNavigateToAttend
         onRequestClose={() => setGoalsHubOpen(false)}
       >
         <SalesGoalsScreen onClose={() => setGoalsHubOpen(false)} />
+      </Modal>
+
+      {/* ── ⏱️ Fullscreen Attendance Modal Fallback ────────────────────────── */}
+      <Modal
+        visible={attendanceModalOpen}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => {
+          setAttendanceModalOpen(false);
+          syncDashboardData();
+        }}
+      >
+        <AttendanceScreen
+          navigation={navigation}
+          onClose={() => {
+            setAttendanceModalOpen(false);
+            syncDashboardData();
+          }}
+        />
       </Modal>
     </View>
   );

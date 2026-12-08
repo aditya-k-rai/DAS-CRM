@@ -11,7 +11,7 @@
  *    - Full Day >= 8 hrs, Half Day < 5 hrs rules + Admin date override controls.
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -26,6 +26,7 @@ import {
   Modal,
   BackHandler,
   AppState,
+  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuthStore } from '../store/authStore';
@@ -34,6 +35,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { apiService } from '../services/apiService';
 import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
+import { CameraView, Camera } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Interface for daily attendance record
@@ -77,9 +79,10 @@ const DEFAULT_EMPLOYEE = { id: 'curr_user', name: 'User', role: 'ADMIN', dept: '
 export interface AttendanceScreenProps {
   onClose?: () => void;
   navigation?: any;
+  route?: any;
 }
 
-export default function AttendanceScreen({ onClose, navigation }: AttendanceScreenProps = {}) {
+export default function AttendanceScreen({ onClose, navigation, route }: AttendanceScreenProps = {}) {
   const { colors, isDark } = useTheme();
   const { t } = useLanguage();
   const { currentUser } = useAuthStore();
@@ -99,8 +102,14 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
 
   // Default activeTab: Admin gets 'MY_ATTENDANCE' (which serves as 'ALL_ATTENDANCE'), Non-Admin gets 'MARK'
   const [activeTab, setActiveTab] = useState<'MARK' | 'MY_ATTENDANCE'>(
-    isAdmin ? 'MY_ATTENDANCE' : 'MARK'
+    route?.params?.initialTab || (isAdmin ? 'MY_ATTENDANCE' : 'MARK')
   );
+
+  useEffect(() => {
+    if (route?.params?.initialTab) {
+      setActiveTab(route.params.initialTab);
+    }
+  }, [route?.params?.initialTab]);
 
   const [employeesList, setEmployeesList] = useState<any[]>([
     {
@@ -162,12 +171,15 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
   const [locationPermissionGranted, setLocationPermissionGranted] = useState(false);
 
   // ── LIVE CAMERA VIEWFINDER MODAL STATE ──────────────────────────────────────
+  const cameraRef = useRef<CameraView | null>(null);
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
   const [flashOn, setFlashOn] = useState(false);
   const [isFrontCamera, setIsFrontCamera] = useState(true);
-  const [capturedPhoto, setCapturedPhoto] = useState<string>(
-    'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80'
-  );
+  const [isCameraReady, setIsCameraReady] = useState(false);
+  const [isCapturingPhoto, setIsCapturingPhoto] = useState(false);
+  const [isSubmittingPunch, setIsSubmittingPunch] = useState(false);
+  const [cameraMountError, setCameraMountError] = useState<string | null>(null);
+  const [capturedPhoto, setCapturedPhoto] = useState<string | null>(null);
 
   // ── GEO-FENCING & LOCATION STATE ────────────────────────────────────────────
   const [userCoords, setUserCoords] = useState<{ lat: number; lng: number }>({
@@ -177,17 +189,60 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
   const [geoDistanceMeters, setGeoDistanceMeters] = useState(14);
   const [isInsideGeoFence, setIsInsideGeoFence] = useState(true);
 
-  // ── PUNCH STATE & LOCATION PRIVACY TIMER ─────────────────────────────────────
+  // ── PUNCH STATE & TODAY SUMMARY ─────────────────────────────────────────────
   const [punchedIn, setPunchedIn] = useState(false);
+  const [todayPunchInfo, setTodayPunchInfo] = useState<{
+    hasCheckIn: boolean;
+    hasCheckOut: boolean;
+    checkInTime: string | null;
+    checkOutTime: string | null;
+    workingHours: number;
+    inLocation: string | null;
+    selfieUrl: string | null;
+  }>({
+    hasCheckIn: false,
+    hasCheckOut: false,
+    checkInTime: null,
+    checkOutTime: null,
+    workingHours: 0,
+    inLocation: null,
+    selfieUrl: null,
+  });
+
+  const refreshTodayStatus = useCallback(async () => {
+    try {
+      const token = useAuthStore.getState().token;
+      const st = await apiService.getAttendanceTodayStatus(token, currentUser.id);
+      if (st) {
+        setPunchedIn(Boolean(st.punchedIn));
+        setTodayPunchInfo({
+          hasCheckIn: Boolean(st.hasCheckIn || st.checkIn),
+          hasCheckOut: Boolean(st.hasCheckOut || st.checkOut),
+          checkInTime: st.checkIn
+            ? new Date(st.checkIn).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : null,
+          checkOutTime: st.checkOut
+            ? new Date(st.checkOut).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : null,
+          workingHours: Number(st.workingHours || 0),
+          inLocation: st.inLocation || null,
+          selfieUrl: st.selfieUrl || null,
+        });
+      }
+    } catch (_) {}
+  }, [currentUser.id]);
 
   useEffect(() => {
-    const token = useAuthStore.getState().token;
-    apiService.getAttendanceTodayStatus(token, currentUser.id).then((st) => {
-      if (st) {
-        setPunchedIn(st.punchedIn);
-      }
-    }).catch(() => {});
-  }, [currentUser.id]);
+    refreshTodayStatus();
+  }, [refreshTodayStatus]);
+
+  useEffect(() => {
+    if (!navigation?.addListener) return;
+    const unsub = navigation.addListener('focus', () => {
+      refreshTodayStatus();
+    });
+    return unsub;
+  }, [navigation, refreshTodayStatus]);
 
   const [locationPromptOpen, setLocationPromptOpen] = useState(false);
 
@@ -259,7 +314,19 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
     setServerFormattedDate(dateStr);
   };
 
+  const checkPermissionsStatus = useCallback(async () => {
+    try {
+      const [camPerm, locPerm] = await Promise.all([
+        Camera.getCameraPermissionsAsync().catch(() => ({ status: 'undetermined' })),
+        Location.getForegroundPermissionsAsync().catch(() => ({ status: 'undetermined' })),
+      ]);
+      setCameraPermissionGranted(camPerm.status === 'granted');
+      setLocationPermissionGranted(locPerm.status === 'granted');
+    } catch (_) {}
+  }, []);
+
   useEffect(() => {
+    checkPermissionsStatus();
     if (!isAdmin) {
       requestAllPermissions();
     }
@@ -341,7 +408,7 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
         outTime,
         outGeo: null,
         workingHours,
-        selfieUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+        selfieUrl: '',
       };
     }
     return map;
@@ -360,7 +427,8 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
 
       if (Array.isArray(apiRecords) && apiRecords.length > 0) {
         for (const rec of apiRecords) {
-          const d = new Date(rec.date).getDate();
+          const isoMatch = typeof rec.date === 'string' ? rec.date.match(/^(\d{4})-(\d{2})-(\d{2})/) : null;
+          const d = isoMatch ? parseInt(isoMatch[3], 10) : new Date(rec.date).getUTCDate();
           if (d >= 1 && d <= daysInMonth) {
             let status: DailyRecord['status'] = 'PRESENT';
             let statusLabel = 'Full Day';
@@ -394,14 +462,14 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
 
             let inGeo = 'Office HQ (28.440743, 77.531117)';
             let outGeo: string | null = null;
-            let selfieUrl = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80';
+            let selfieUrl = '';
 
             if (rec.notes) {
               try {
                 const meta = JSON.parse(rec.notes);
                 if (meta.inLocation) inGeo = meta.inLocation;
                 if (meta.outLocation) outGeo = meta.outLocation;
-                if (meta.selfieUrl) selfieUrl = meta.selfieUrl;
+                if (meta.selfieUrl || meta.outImage) selfieUrl = meta.selfieUrl || meta.outImage;
               } catch {}
             }
 
@@ -487,17 +555,26 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
     return { lat: 28.440743, lng: 77.531117, isLocOk: false };
   };
 
-  // ── REAL DEVICE CAMERA LAUNCH & SELFIE CAPTURE ───────────────────────────
-  const handleLaunchDeviceCamera = async () => {
+  // ── IN-APP CAMERA PERMISSION & SHUTTER CAPTURE ─────────────────────────────
+  const requestCameraPermissionOnly = async (): Promise<boolean> => {
     try {
-      // 1. Request Android native camera permission
       if (Platform.OS === 'android') {
         await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA);
       }
+      const { status } = await Camera.requestCameraPermissionsAsync();
+      const granted = status === 'granted';
+      setCameraPermissionGranted(granted);
+      return granted;
+    } catch (_) {
+      return false;
+    }
+  };
 
-      // 2. Request Expo ImagePicker camera permission
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
+  // Fallback only if hardware CameraView fails to mount (e.g. legacy native binary or emulator issue)
+  const handleLaunchDeviceCameraFallback = async () => {
+    try {
+      const granted = await requestCameraPermissionOnly();
+      if (!granted) {
         Alert.alert(
           '📷 Camera Permission Required',
           'Camera access is required to capture live attendance selfies. Please grant Camera permission in device settings.',
@@ -509,29 +586,44 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
         return false;
       }
 
-      setCameraPermissionGranted(true);
-
-      // 3. Launch native camera
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.8,
+        allowsEditing: false,
+        quality: 0.5,
+        base64: true,
         cameraType: isFrontCamera ? ImagePicker.CameraType.front : ImagePicker.CameraType.back,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
-        const takenUri = result.assets[0].uri;
-        setCapturedPhoto(takenUri);
-        setCameraModalOpen(true);
-        await fetchCurrentLocation();
+        const asset = result.assets[0];
+        const photoData = asset.base64 ? `data:image/jpeg;base64,${asset.base64}` : asset.uri;
+        setCapturedPhoto(photoData);
+        setCameraMountError(null);
         return true;
       }
     } catch (err) {
-      console.log('Camera launch error:', err);
-      setCameraModalOpen(true);
+      console.log('System camera fallback error:', err);
     }
     return false;
+  };
+
+  const handleCaptureSelfie = async () => {
+    if (!cameraRef.current || isCapturingPhoto) return;
+    setIsCapturingPhoto(true);
+    try {
+      const photo = await cameraRef.current.takePictureAsync({
+        quality: 0.45,
+        base64: true,
+      });
+      if (photo) {
+        const photoUri = photo.base64 ? `data:image/jpeg;base64,${photo.base64}` : photo.uri;
+        setCapturedPhoto(photoUri);
+      }
+    } catch (err: any) {
+      Alert.alert('Capture Error', err?.message || 'Could not capture selfie. Please try again or flip camera.');
+    } finally {
+      setIsCapturingPhoto(false);
+    }
   };
 
   // Request all permissions on mount / action
@@ -545,99 +637,130 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
         ]);
       } catch (e) {}
     }
-    await ImagePicker.requestCameraPermissionsAsync();
-    await Location.requestForegroundPermissionsAsync();
+    const camRes = await Camera.requestCameraPermissionsAsync().catch(() => ({ status: 'denied' }));
+    setCameraPermissionGranted(camRes.status === 'granted');
+    const locRes = await Location.requestForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
+    setLocationPermissionGranted(locRes.status === 'granted');
     await fetchCurrentLocation();
   };
 
-  // ── PUNCH TOGGLE & CAMERA CAPTURE HANDLER ─────────────────────────
+  // ── PUNCH TOGGLE & IN-APP CAMERA LAUNCH HANDLER ────────────────────────────
   const handlePunchToggle = async () => {
-    await requestAllPermissions();
-    const success = await handleLaunchDeviceCamera();
-    if (!success) {
-      setCameraModalOpen(true);
+    setCapturedPhoto(null);
+    setCameraMountError(null);
+    setIsCameraReady(false);
+    setCameraModalOpen(true);
+
+    // Request/verify Camera & Location permissions concurrently while the modal opens
+    const [camGranted] = await Promise.all([
+      requestCameraPermissionOnly(),
+      fetchCurrentLocation(),
+    ]);
+    if (!camGranted) {
+      // Keep modal open — the in-modal permission view lets the user grant access cleanly
+      return;
     }
   };
 
   const executePunch = async (isAdminOverride: boolean) => {
-    await fetchCurrentLocation();
-    const token = useAuthStore.getState().token;
-    const serverData = await apiService.getServerTime();
-    const nowTime = serverData.formattedTime || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setServerTimeDisplay(serverData.serverTime);
-    setServerFormattedTime(nowTime);
-
-    const currentGeoStr = `${userCoords.lat.toFixed(6)}, ${userCoords.lng.toFixed(6)} (${OFFICE_GEO.name} • ${geoDistanceMeters}m from HQ)`;
-    const punchType = punchedIn ? 'OUT' : 'IN';
-
-    const newPhoto = capturedPhoto;
-
+    if (!isAdminOverride && !capturedPhoto) {
+      Alert.alert('Selfie Required', 'Please capture a live selfie inside the camera frame before confirming your punch.');
+      return;
+    }
+    setIsSubmittingPunch(true);
     try {
-      await apiService.recordAttendancePunch(token, {
+      const locResult = await fetchCurrentLocation();
+      const activeLat = locResult?.lat ?? userCoords.lat;
+      const activeLng = locResult?.lng ?? userCoords.lng;
+      const activeDist = calculateDistanceMeters(activeLat, activeLng, OFFICE_GEO.lat, OFFICE_GEO.lng);
+
+      const token = useAuthStore.getState().token;
+      const serverData = await apiService.getServerTime();
+      const nowTime = serverData.formattedTime || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setServerTimeDisplay(serverData.serverTime);
+      setServerFormattedTime(nowTime);
+
+      const currentGeoStr = `${activeLat.toFixed(6)}, ${activeLng.toFixed(6)} (${OFFICE_GEO.name} • ${activeDist}m from HQ)`;
+      const punchType = punchedIn ? 'OUT' : 'IN';
+      const newPhoto = capturedPhoto || '';
+
+      const punchRes: any = await apiService.recordAttendancePunch(token, {
         type: punchType,
         location: currentGeoStr,
-        image: newPhoto,
+        image: newPhoto || undefined,
       });
-    } catch (e) {
-      console.log('Attendance Sync Error:', e);
-    }
 
-    const todayDate = new Date().getDate();
+      const todayDate = new Date().getDate();
+      const syncStatusNote = punchRes?.queuedOffline
+        ? 'Saved locally & queued for cloud sync.'
+        : 'Live GPS location & selfie image synced to CRM backend!';
 
-    if (punchedIn) {
-      setPunchedIn(false);
-      setRecordsMap((prev) => ({
-        ...prev,
-        [todayDate]: {
-          ...(prev[todayDate] || {
-            day: todayDate,
-            status: 'PRESENT',
-            statusLabel: 'Full Day',
-            inTime: '09:15 AM',
-            inGeo: currentGeoStr,
+      if (punchedIn) {
+        setPunchedIn(false);
+        const recHours = punchRes?.record?.workingHours != null ? Number(punchRes.record.workingHours) : todayPunchInfo.workingHours;
+        setRecordsMap((prev) => ({
+          ...prev,
+          [todayDate]: {
+            ...(prev[todayDate] || {
+              day: todayDate,
+              status: 'PRESENT',
+              statusLabel: 'Full Day',
+              inTime: todayPunchInfo.checkInTime || nowTime,
+              inGeo: todayPunchInfo.inLocation || currentGeoStr,
+              outTime: nowTime,
+              outGeo: currentGeoStr,
+              workingHours: `${recHours}h`,
+              selfieUrl: newPhoto,
+            }),
             outTime: nowTime,
             outGeo: currentGeoStr,
-            workingHours: '8h 30m',
-            selfieUrl: newPhoto,
-          }),
-          outTime: nowTime,
-          outGeo: currentGeoStr,
-          statusLabel: isAdminOverride ? 'Punched Out (Override)' : 'Full Day (8h 30m)',
-          selfieUrl: newPhoto,
-        },
-      }));
-      setCameraModalOpen(false);
-      Alert.alert(
-        '✅ Punched Out (Server & Backend Synced)',
-        `Server Timestamp: ${serverData.serverTime}\n\nPunch out recorded at ${nowTime} from ${currentGeoStr}.\n\nLive GPS location & selfie image synced to CRM backend!`
-      );
-    } else {
-      setPunchedIn(true);
-      setRecordsMap((prev) => ({
-        ...prev,
-        [todayDate]: {
-          ...(prev[todayDate] || {
-            day: todayDate,
+            workingHours: `${recHours}h`,
+            statusLabel: isAdminOverride ? 'Punched Out (Override)' : `Punched Out (${recHours}h)`,
+            selfieUrl: newPhoto || prev[todayDate]?.selfieUrl || '',
+          },
+        }));
+        setCameraModalOpen(false);
+        await refreshTodayStatus();
+        fetchEmployeeAttendance(selectedEmployeeId, currentMonthIndex, currentYear);
+        Alert.alert(
+          '✅ Punched Out Successfully',
+          `Server Timestamp: ${serverData.serverTime}\n\nPunch out recorded at ${nowTime} from ${currentGeoStr}.\n\n${syncStatusNote}`
+        );
+      } else {
+        setPunchedIn(true);
+        setRecordsMap((prev) => ({
+          ...prev,
+          [todayDate]: {
+            ...(prev[todayDate] || {
+              day: todayDate,
+              status: 'PRESENT',
+              statusLabel: 'Punched In (Today)',
+              inTime: nowTime,
+              inGeo: currentGeoStr,
+              outTime: null,
+              outGeo: null,
+              workingHours: '0h (Active)',
+              selfieUrl: newPhoto,
+            }),
             status: 'PRESENT',
-            statusLabel: 'Punched In (Today)',
             inTime: nowTime,
             inGeo: currentGeoStr,
-            outTime: null,
-            outGeo: null,
-            workingHours: '0h (Active)',
-            selfieUrl: newPhoto,
-          }),
-          inTime: nowTime,
-          inGeo: currentGeoStr,
-          statusLabel: isAdminOverride ? 'Punched In (Override)' : 'Punched In (Today)',
-          selfieUrl: newPhoto,
-        },
-      }));
-      setCameraModalOpen(false);
-      Alert.alert(
-        '🎉 Punched In Successfully!',
-        `Server Timestamp: ${serverData.serverTime}\n\nPunch in recorded at ${nowTime} from ${currentGeoStr}.\n\nLive GPS location & selfie image synced!`
-      );
+            statusLabel: isAdminOverride ? 'Punched In (Override)' : 'Punched In (Active)',
+            selfieUrl: newPhoto || prev[todayDate]?.selfieUrl || '',
+          },
+        }));
+        setCameraModalOpen(false);
+        await refreshTodayStatus();
+        fetchEmployeeAttendance(selectedEmployeeId, currentMonthIndex, currentYear);
+        Alert.alert(
+          '🎉 Punched In Successfully!',
+          `Server Timestamp: ${serverData.serverTime}\n\nPunch in recorded at ${nowTime} from ${currentGeoStr}.\n\n${syncStatusNote}`
+        );
+      }
+    } catch (e: any) {
+      Alert.alert('Punch Failed', e?.message || 'Unable to save attendance punch. Please try again.');
+    } finally {
+      setIsSubmittingPunch(false);
     }
   };
 
@@ -676,7 +799,7 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
           outTime,
           outGeo: outTime ? '28.440743, 77.531117' : null,
           workingHours,
-          selfieUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+          selfieUrl: '',
         }),
         status: newStatus,
         statusLabel,
@@ -728,7 +851,7 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
     outTime: null,
     outGeo: null,
     workingHours: '0h',
-    selfieUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+    selfieUrl: '',
   };
 
   const insets = useSafeAreaInsets();
@@ -780,11 +903,37 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
                 </Text>
               </TouchableOpacity>
 
-              <TouchableOpacity onPress={handleLaunchDeviceCamera} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <TouchableOpacity onPress={requestCameraPermissionOnly} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <Text style={{ fontSize: 10, fontWeight: '800', color: cameraPermissionGranted ? '#34d399' : '#f87171' }}>
-                  {cameraPermissionGranted ? '📷 Camera Ready' : '🔴 Tap to Grant Camera'}
+                  {cameraPermissionGranted ? '📷 In-App Camera Ready' : '🔴 Tap to Grant Camera'}
                 </Text>
               </TouchableOpacity>
+            </View>
+
+            {/* Today's Live Punch Summary Card */}
+            <View style={[styles.todaySummaryCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.todaySummaryTitle, { color: colors.text }]}>
+                    {todayPunchInfo.hasCheckOut
+                      ? '✅ Completed Today'
+                      : punchedIn
+                        ? '🟢 Clocked In (Shift Active)'
+                        : '⏳ Not Punched In Yet'}
+                  </Text>
+                  <Text style={[styles.todaySummarySub, { color: colors.textMuted }]}>
+                    {todayPunchInfo.hasCheckIn
+                      ? `In: ${todayPunchInfo.checkInTime || '—'}${todayPunchInfo.hasCheckOut ? `  •  Out: ${todayPunchInfo.checkOutTime || '—'}  •  ${todayPunchInfo.workingHours}h` : '  •  Shift running'}`
+                      : 'Tap Punch In below to open the live in-app selfie camera'}
+                  </Text>
+                </View>
+                {!!todayPunchInfo.selfieUrl && (
+                  <Image
+                    source={{ uri: todayPunchInfo.selfieUrl }}
+                    style={styles.todaySelfieThumb}
+                  />
+                )}
+              </View>
             </View>
 
             {/* Geo-Fence Location Telemetry Card */}
@@ -810,20 +959,36 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
               </View>
             </View>
 
-            {/* Big Punch Button (Launches Camera) */}
-            <TouchableOpacity
-              style={[styles.bigPunchBtn, punchedIn ? styles.bigPunchBtnOut : styles.bigPunchBtnIn]}
-              onPress={handlePunchToggle}
-              activeOpacity={0.85}
-            >
-              <Text style={styles.bigPunchBtnIcon}>📷</Text>
-              <Text style={styles.bigPunchBtnText}>
-                {punchedIn ? `${t.attPunchOut} →` : `${t.attPunchIn} →`}
-              </Text>
-              <Text style={styles.bigPunchBtnSub}>
-                Launches Camera + Captures GPS Coords + Syncs Server Timestamp
-              </Text>
-            </TouchableOpacity>
+            {/* Big Punch / Completed Action Button */}
+            {todayPunchInfo.hasCheckOut ? (
+              <TouchableOpacity
+                style={[styles.bigPunchBtn, { backgroundColor: '#4f46e5' }]}
+                onPress={() => setActiveTab('MY_ATTENDANCE')}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.bigPunchBtnIcon}>✅</Text>
+                <Text style={styles.bigPunchBtnText}>
+                  Attendance Completed Today ({todayPunchInfo.workingHours}h)
+                </Text>
+                <Text style={styles.bigPunchBtnSub}>
+                  In: {todayPunchInfo.checkInTime || '—'} • Out: {todayPunchInfo.checkOutTime || '—'} • Tap to view log →
+                </Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={[styles.bigPunchBtn, punchedIn ? styles.bigPunchBtnOut : styles.bigPunchBtnIn]}
+                onPress={handlePunchToggle}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.bigPunchBtnIcon}>📷</Text>
+                <Text style={styles.bigPunchBtnText}>
+                  {punchedIn ? `${t.attPunchOut} →` : `${t.attPunchIn} →`}
+                </Text>
+                <Text style={styles.bigPunchBtnSub}>
+                  Opens In-App Selfie Camera + GPS Verification + Cloud Sync
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
 
@@ -926,7 +1091,7 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
               </View>
             </View>
 
-            {/* 28-DAY CALENDAR GRID WITH SWIPE SLIDER GESTURE */}
+            {/* FULL-MONTH CALENDAR GRID WITH WEEKDAY ALIGNMENT & SWIPE GESTURE */}
             <View
               style={[styles.calendarCard, { backgroundColor: colors.cardBg, borderColor: colors.border }]}
               onTouchStart={handleTouchStart}
@@ -945,7 +1110,16 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
               </View>
 
               <View style={styles.calendarGrid}>
-                {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => {
+                {Array.from(
+                  { length: new Date(currentYear, currentMonthIndex, 1).getDay() },
+                  (_, idx) => (
+                    <View key={`empty_${idx}`} style={styles.gridDayCol} />
+                  )
+                )}
+                {Array.from(
+                  { length: new Date(currentYear, currentMonthIndex + 1, 0).getDate() },
+                  (_, i) => i + 1
+                ).map((d) => {
                   const rec = recordsMap[d];
                   const isSel = d === selectedDay;
 
@@ -1032,6 +1206,17 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
                   )}
                 </View>
               </View>
+
+              {/* Captured Selfie Preview if present */}
+              {!!activeDayRecord.selfieUrl && (
+                <View style={[styles.punchRecordBox, { marginTop: 8, backgroundColor: colors.inputBg, borderColor: colors.border }]}>
+                  <Image source={{ uri: activeDayRecord.selfieUrl }} style={{ width: 44, height: 44, borderRadius: 10, borderWidth: 1, borderColor: '#22c55e' }} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.punchRecordTitle, { color: colors.text }]}>📸 Verified Attendance Selfie</Text>
+                    <Text style={{ fontSize: 10, color: '#22c55e', fontWeight: '700' }}>Captured via live in-app camera</Text>
+                  </View>
+                </View>
+              )}
             </View>
 
             {/* 👑 ADMIN EXCLUSIVE OVERRIDE CONTROLS */}
@@ -1081,9 +1266,16 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
       </ScrollView>
 
       {/* ─────────────────────────────────────────────────────────────────────────── */}
-      {/* 📷 LIVE ATTENDANCE SELFIE CAMERA VIEWFINDER MODAL                           */}
+      {/* 📷 LIVE IN-APP ATTENDANCE SELFIE CAMERA VIEWFINDER MODAL                   */}
       {/* ─────────────────────────────────────────────────────────────────────────── */}
-      <Modal visible={cameraModalOpen} transparent animationType="slide">
+      <Modal
+        visible={cameraModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (!isSubmittingPunch) setCameraModalOpen(false);
+        }}
+      >
         <View style={styles.camModalOverlay}>
           <View style={styles.camModalCard}>
             {/* Modal Header */}
@@ -1091,69 +1283,193 @@ export default function AttendanceScreen({ onClose, navigation }: AttendanceScre
               <View style={{ flex: 1 }}>
                 <Text style={styles.camModalTitle}>📷 Live Attendance Selfie Camera</Text>
                 <Text style={styles.camModalSub}>
-                  {punchedIn ? 'Verify identity to Punch Out' : 'Verify identity to Punch In'} • Anti-Tamper Verification
+                  {punchedIn ? 'Verify identity to Punch Out' : 'Verify identity to Punch In'} • In-App Anti-Tamper Cam
                 </Text>
               </View>
-              <TouchableOpacity onPress={() => setCameraModalOpen(false)} style={styles.camCloseBtn}>
+              <TouchableOpacity
+                onPress={() => setCameraModalOpen(false)}
+                disabled={isSubmittingPunch}
+                style={styles.camCloseBtn}
+              >
                 <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '900' }}>✕</Text>
               </TouchableOpacity>
             </View>
 
             {/* Live Camera Viewfinder Screen Viewport */}
             <View style={styles.camViewportBox}>
-              <Image source={{ uri: capturedPhoto }} style={styles.camLivePreview} />
+              {!cameraPermissionGranted ? (
+                <View style={styles.camPermissionFallback}>
+                  <Text style={{ fontSize: 36, marginBottom: 8 }}>📷</Text>
+                  <Text style={styles.camPermTitle}>Camera Permission Required</Text>
+                  <Text style={styles.camPermSub}>
+                    Allow DAS CRM to use the in-app selfie camera for attendance verification.
+                  </Text>
+                  <TouchableOpacity
+                    style={styles.camPermBtn}
+                    onPress={requestCameraPermissionOnly}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={styles.camPermBtnText}>🔓 Grant Camera Access</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.camSettingsLinkBtn}
+                    onPress={() => Linking.openSettings()}
+                  >
+                    <Text style={{ color: '#94a3b8', fontSize: 11, fontWeight: '700' }}>Open Device Settings →</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : capturedPhoto ? (
+                <>
+                  <Image source={{ uri: capturedPhoto }} style={styles.camLivePreview} />
+                  <View style={styles.camTopBadgesRow}>
+                    <View style={[styles.camStatusPill, { backgroundColor: 'rgba(16,185,129,0.9)' }]}>
+                      <Text style={styles.camStatusPillText}>✓ SELFIE CAPTURED</Text>
+                    </View>
+                  </View>
+                </>
+              ) : cameraMountError ? (
+                <View style={styles.camPermissionFallback}>
+                  <Text style={{ fontSize: 32, marginBottom: 8 }}>⚠️</Text>
+                  <Text style={styles.camPermTitle}>Live Preview Unavailable</Text>
+                  <Text style={styles.camPermSub}>{cameraMountError}</Text>
+                  <TouchableOpacity
+                    style={styles.camPermBtn}
+                    onPress={handleLaunchDeviceCameraFallback}
+                    activeOpacity={0.85}
+                  >
+                    <Text style={styles.camPermBtnText}>📷 Use System Camera Fallback</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <>
+                  <CameraView
+                    ref={cameraRef}
+                    style={styles.camLivePreview}
+                    facing={isFrontCamera ? 'front' : 'back'}
+                    flash={flashOn ? (isFrontCamera ? 'screen' : 'on') : 'off'}
+                    onCameraReady={() => setIsCameraReady(true)}
+                    onMountError={(e) => setCameraMountError(e?.message || 'Camera preview failed to start.')}
+                  />
 
-              <View style={styles.camTargetGuideRing}>
-                <Text style={styles.camTargetGuideText}>
-                  {isFrontCamera ? 'Center face inside circle' : 'Rear Lens Viewfinder'}
-                </Text>
-              </View>
+                  {/* Top Live Indicator & Quick Controls */}
+                  <View style={styles.camTopBadgesRow}>
+                    <View style={[styles.camStatusPill, { backgroundColor: 'rgba(2,6,23,0.75)' }]}>
+                      <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: isCameraReady ? '#22c55e' : '#f59e0b' }} />
+                      <Text style={styles.camStatusPillText}>
+                        {isCameraReady ? `LIVE • ${isFrontCamera ? 'FRONT' : 'REAR'}` : 'INITIALIZING...'}
+                      </Text>
+                    </View>
+
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <TouchableOpacity
+                        style={[styles.camMiniCtrlBtn, flashOn && styles.camToolbarBtnActive]}
+                        onPress={() => setFlashOn((prev) => !prev)}
+                      >
+                        <Text style={styles.camMiniCtrlText}>{flashOn ? '⚡ On' : '⚡ Off'}</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.camMiniCtrlBtn}
+                        onPress={() => {
+                          setIsCameraReady(false);
+                          setIsFrontCamera((prev) => !prev);
+                        }}
+                      >
+                        <Text style={styles.camMiniCtrlText}>🔄 Flip</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+
+                  {/* Face Alignment Ring Guide */}
+                  <View pointerEvents="none" style={styles.camTargetGuideRing}>
+                    <Text style={styles.camTargetGuideText}>
+                      {isFrontCamera ? 'Align face inside ring' : 'Point at subject'}
+                    </Text>
+                  </View>
+                </>
+              )}
 
               {/* HUD Live Stats Overlay & GPS Refetch */}
               <View style={styles.camHudOverlay}>
-                <Text style={styles.camHudText}>🕒 Time: {serverFormattedTime} (Asia/Kolkata)</Text>
-                <Text style={styles.camHudText}>📍 GPS: {userCoords.lat.toFixed(6)}, {userCoords.lng.toFixed(6)}</Text>
+                <Text style={styles.camHudText}>🕒 Time: {serverFormattedTime} (IST)</Text>
+                <Text style={styles.camHudText} numberOfLines={1}>
+                  📍 GPS: {userCoords.lat.toFixed(6)}, {userCoords.lng.toFixed(6)}
+                </Text>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text style={[styles.camHudText, { color: '#34d399' }]}>
-                    🟢 Office Geo-Fence: {geoDistanceMeters}m from HQ Hub
+                  <Text style={[styles.camHudText, { color: isInsideGeoFence ? '#34d399' : '#fbbf24' }]}>
+                    {isInsideGeoFence ? '🟢' : '🟡'} {geoDistanceMeters}m from {OFFICE_GEO.name}
                   </Text>
-                  <TouchableOpacity onPress={fetchCurrentLocation} style={{ backgroundColor: 'rgba(56,189,248,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
-                    <Text style={{ fontSize: 8, color: '#38bdf8', fontWeight: '800' }}>🔄 Refresh GPS</Text>
+                  <TouchableOpacity
+                    onPress={fetchCurrentLocation}
+                    style={{ backgroundColor: 'rgba(56,189,248,0.2)', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4 }}
+                  >
+                    <Text style={{ fontSize: 9, color: '#38bdf8', fontWeight: '800' }}>🔄 Refresh GPS</Text>
                   </TouchableOpacity>
                 </View>
               </View>
             </View>
 
-            {/* Camera Control Toolbar (Open Native Camera & Switch Lens) */}
-            <View style={{ flexDirection: 'row', gap: 10, marginVertical: 10 }}>
-              <TouchableOpacity
-                style={[styles.camToolbarBtn, { backgroundColor: '#4f46e5', flex: 1.5 }]}
-                onPress={handleLaunchDeviceCamera}
-              >
-                <Text style={[styles.camToolbarText, { color: '#ffffff', fontWeight: '900' }]}>📷 Launch Device Camera</Text>
-              </TouchableOpacity>
+            {/* Capture Shutter OR Retake + Confirm Controls */}
+            {!capturedPhoto ? (
+              <View style={styles.shutterSection}>
+                <TouchableOpacity
+                  style={[
+                    styles.shutterOuterRing,
+                    (!cameraPermissionGranted || Boolean(cameraMountError) || isCapturingPhoto) && { opacity: 0.45 },
+                  ]}
+                  onPress={handleCaptureSelfie}
+                  disabled={!cameraPermissionGranted || Boolean(cameraMountError) || isCapturingPhoto}
+                  activeOpacity={0.8}
+                >
+                  <View style={styles.shutterInnerBtn}>
+                    {isCapturingPhoto ? (
+                      <ActivityIndicator color="#0f172a" size="small" />
+                    ) : (
+                      <Text style={{ fontSize: 24 }}>📸</Text>
+                    )}
+                  </View>
+                </TouchableOpacity>
+                <Text style={styles.shutterHintText}>
+                  {isCapturingPhoto ? 'Capturing Selfie...' : 'Tap shutter to capture live selfie'}
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.confirmRow}>
+                <TouchableOpacity
+                  style={[styles.camActionHalfBtn, { backgroundColor: '#1e293b', borderColor: '#334155', borderWidth: 1 }]}
+                  onPress={() => {
+                    setCapturedPhoto(null);
+                    setIsCameraReady(false);
+                    setCameraMountError(null);
+                  }}
+                  disabled={isSubmittingPunch}
+                >
+                  <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: 12 }}>🔄 Retake</Text>
+                </TouchableOpacity>
 
-              <TouchableOpacity
-                style={[styles.camToolbarBtn, { flex: 1 }]}
-                onPress={() => setIsFrontCamera(!isFrontCamera)}
-              >
-                <Text style={styles.camToolbarText}>🔄 Switch ({isFrontCamera ? 'Front' : 'Rear'})</Text>
-              </TouchableOpacity>
-            </View>
-
-            {/* Snap & Confirm Punch Button */}
-            <TouchableOpacity
-              style={[styles.snapPunchBtn, punchedIn ? styles.snapPunchBtnOut : styles.snapPunchBtnIn]}
-              onPress={() => {
-                setCameraModalOpen(false);
-                executePunch(false);
-              }}
-              activeOpacity={0.85}
-            >
-              <Text style={styles.snapPunchBtnText}>
-                📸 Confirm {punchedIn ? 'Punch Out' : 'Punch In'} &amp; Sync →
-              </Text>
-            </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.camActionHalfBtn,
+                    punchedIn ? styles.snapPunchBtnOut : styles.snapPunchBtnIn,
+                    { flex: 1.6 },
+                    isSubmittingPunch && { opacity: 0.7 },
+                  ]}
+                  onPress={() => executePunch(false)}
+                  disabled={isSubmittingPunch}
+                  activeOpacity={0.85}
+                >
+                  {isSubmittingPunch ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <ActivityIndicator color="#ffffff" size="small" />
+                      <Text style={styles.snapPunchBtnText}>Syncing...</Text>
+                    </View>
+                  ) : (
+                    <Text style={styles.snapPunchBtnText}>
+                      ✅ Confirm {punchedIn ? 'Punch Out' : 'Punch In'} →
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
         </View>
       </Modal>
@@ -1305,8 +1621,8 @@ const styles = StyleSheet.create({
   calendarHeaderInfo: { marginBottom: 8 },
   calendarDaysRow: { flexDirection: 'row', justifyContent: 'space-around', marginBottom: 6 },
   calendarDayHeader: { fontSize: 10, fontWeight: '800', color: '#94a3b8', width: 32, textAlign: 'center' },
-  calendarGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 4 },
-  gridDayCol: { width: '13%', alignItems: 'center', marginVertical: 3 },
+  calendarGrid: { flexDirection: 'row', flexWrap: 'wrap' },
+  gridDayCol: { width: '14.28%', alignItems: 'center', marginVertical: 4 },
   dayCircle: { width: 32, height: 32, borderRadius: 16, justifyContent: 'center', alignItems: 'center' },
   selectedDayCircle: { borderWidth: 2, borderColor: '#4f46e5' },
   dayCircleText: { fontSize: 11, fontWeight: '800' },
@@ -1333,26 +1649,51 @@ const styles = StyleSheet.create({
   overrideBtn: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
   overrideBtnText: { fontSize: 10, fontWeight: '800' },
 
-  camModalOverlay: { flex: 1, backgroundColor: 'rgba(2,6,23,0.9)', justifyContent: 'center', alignItems: 'center', padding: 16 },
-  camModalCard: { width: '100%', maxWidth: 440, backgroundColor: '#0f172a', borderRadius: 20, borderWidth: 1, borderColor: '#1e293b', padding: 16 },
+  todaySummaryCard: { borderRadius: 14, padding: 12, borderWidth: 1 },
+  todaySummaryTitle: { fontSize: 13, fontWeight: '900' },
+  todaySummarySub: { fontSize: 11, marginTop: 3 },
+  todaySelfieThumb: { width: 42, height: 42, borderRadius: 21, borderWidth: 2, borderColor: '#22c55e', marginLeft: 10 },
+
+  camModalOverlay: { flex: 1, backgroundColor: 'rgba(2,6,23,0.92)', justifyContent: 'center', alignItems: 'center', padding: 16 },
+  camModalCard: { width: '100%', maxWidth: 440, backgroundColor: '#0f172a', borderRadius: 22, borderWidth: 1, borderColor: '#1e293b', padding: 16 },
   camModalHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
   camModalTitle: { fontSize: 14, fontWeight: '800', color: '#ffffff' },
   camModalSub: { fontSize: 10, color: '#94a3b8' },
-  camCloseBtn: { backgroundColor: '#1e293b', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 },
+  camCloseBtn: { backgroundColor: '#1e293b', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 },
 
-  camViewportBox: { width: '100%', height: 260, borderRadius: 16, overflow: 'hidden', position: 'relative', backgroundColor: '#020617', borderWidth: 2, borderColor: '#38bdf8' },
+  camViewportBox: { width: '100%', height: 340, borderRadius: 16, overflow: 'hidden', position: 'relative', backgroundColor: '#020617', borderWidth: 2, borderColor: '#38bdf8' },
   camLivePreview: { width: '100%', height: '100%' },
-  camTargetGuideRing: { position: 'absolute', top: 30, left: '20%', right: '20%', bottom: 60, borderRadius: 80, borderWidth: 2, borderColor: 'rgba(56,189,248,0.6)', justifyContent: 'center', alignItems: 'center' },
-  camTargetGuideText: { color: '#ffffff', fontSize: 10, fontWeight: '800', backgroundColor: 'rgba(0,0,0,0.6)', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 4 },
+  camTopBadgesRow: { position: 'absolute', top: 10, left: 10, right: 10, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  camStatusPill: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999 },
+  camStatusPillText: { color: '#ffffff', fontSize: 9, fontWeight: '900', letterSpacing: 0.4 },
+  camMiniCtrlBtn: { backgroundColor: 'rgba(2,6,23,0.75)', paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
+  camMiniCtrlText: { color: '#ffffff', fontSize: 10, fontWeight: '800' },
+  camTargetGuideRing: { position: 'absolute', top: 50, left: '20%', right: '20%', bottom: 82, borderRadius: 100, borderWidth: 2, borderStyle: 'dashed', borderColor: 'rgba(56,189,248,0.65)', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 10 },
+  camTargetGuideText: { color: '#ffffff', fontSize: 10, fontWeight: '800', backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 },
+
+  camPermissionFallback: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20, paddingBottom: 70 },
+  camPermTitle: { color: '#ffffff', fontSize: 15, fontWeight: '900', textAlign: 'center', marginBottom: 4 },
+  camPermSub: { color: '#94a3b8', fontSize: 11, textAlign: 'center', lineHeight: 16, marginBottom: 14 },
+  camPermBtn: { backgroundColor: '#4f46e5', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10 },
+  camPermBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '800' },
+  camSettingsLinkBtn: { marginTop: 10, paddingVertical: 4 },
 
   camHudOverlay: { position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: 'rgba(2,6,23,0.85)', padding: 8, gap: 2 },
   camHudText: { fontSize: 9, color: '#cbd5e1', fontWeight: '700' },
 
+  shutterSection: { alignItems: 'center', marginTop: 14, gap: 6 },
+  shutterOuterRing: { width: 72, height: 72, borderRadius: 36, borderWidth: 4, borderColor: '#38bdf8', justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(56,189,248,0.12)' },
+  shutterInnerBtn: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' },
+  shutterHintText: { color: '#94a3b8', fontSize: 11, fontWeight: '700' },
+
+  confirmRow: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  camActionHalfBtn: { flex: 1, borderRadius: 12, paddingVertical: 13, alignItems: 'center', justifyContent: 'center' },
+
   camToolbarBtn: { backgroundColor: '#1e293b', borderRadius: 10, paddingVertical: 8, paddingHorizontal: 10, alignItems: 'center', borderWidth: 1, borderColor: '#334155' },
-  camToolbarBtnActive: { backgroundColor: 'rgba(251,191,36,0.2)', borderColor: '#fbbf24' },
+  camToolbarBtnActive: { backgroundColor: 'rgba(251,191,36,0.28)', borderColor: '#fbbf24' },
   camToolbarText: { fontSize: 10, color: '#ffffff', fontWeight: '800' },
 
-  snapPunchBtn: { borderRadius: 12, paddingVertical: 12, alignItems: 'center', marginTop: 6 },
+  snapPunchBtn: { borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
   snapPunchBtnIn: { backgroundColor: '#22c55e' },
   snapPunchBtnOut: { backgroundColor: '#ef4444' },
   snapPunchBtnText: { color: '#ffffff', fontWeight: '900', fontSize: 13 },

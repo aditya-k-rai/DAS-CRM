@@ -835,13 +835,13 @@ class ApiService {
   /** Fetch Server-Authoritative Time & Date from Backend API */
   async getServerTime(): Promise<{ serverTime: string; isoDate: string; timestampMs: number; formattedTime: string; formattedDate: string }> {
     try {
-      const res = await fetch(`${API_BASE}/attendance/server-time`, {
+      const res = await fetchWithFailover('/attendance/server-time', {
         method: 'GET',
         headers: { 'Content-Type': 'application/json' },
-      });
-      if (res.ok) {
+      }, 4000);
+      if (res && res.ok) {
         const data = await res.json();
-        if (data.serverTime) return data;
+        if (data?.serverTime) return data;
       }
     } catch {}
 
@@ -858,38 +858,36 @@ class ApiService {
     };
   }
 
-  /** Record attendance punch in / punch out (/attendance/punch) with offline queue fallback */
-  async recordAttendancePunch(token: string | null, payload: { type: 'IN' | 'OUT'; location?: string; image?: string }) {
-    const localResult = { success: true, timestamp: new Date().toISOString() };
-
-    if (!token) return localResult;
+  /** Record attendance punch in / punch out (/attendance/punch) with multi-endpoint failover & offline queue fallback */
+  async recordAttendancePunch(token: string | null, payload: { type: 'IN' | 'OUT'; location?: string; image?: string; notes?: string }) {
+    const localResult = { success: true, syncedToServer: false, queuedOffline: true, timestamp: new Date().toISOString() };
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch(`${API_BASE}/attendance/punch`, {
+      const res = await fetchWithFailover('/attendance/punch', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      }, 8000);
 
-      if (res.ok) {
-        return await res.json();
+      if (res && res.ok) {
+        const data = await res.json();
+        return { ...data, success: true, syncedToServer: true, queuedOffline: false };
       }
-    } catch (_) {
-      // Backend unreachable: queue the punch for later sync
+    } catch (_) {}
+
+    // Backend unreachable or failed: queue the punch for automatic replay
+    try {
       await offlineSyncEngine.enqueue({
         action: 'ATTENDANCE_PUNCH',
         endpoint: '/attendance/punch',
         method: 'POST',
         payload: { ...payload, queuedAt: new Date().toISOString() },
       });
-    }
+      offlineSyncEngine.flushQueue().catch(() => {});
+    } catch (_) {}
 
     return localResult;
   }
@@ -903,14 +901,14 @@ class ApiService {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
+      if (res && res.ok) {
         return await res.json();
       }
     } catch (_) {}
     return null;
   }
 
-  /** Fetch Monthly Attendance History from Database (/attendance/all or /attendance/my) */
+  /** Fetch Monthly Attendance History from Database (/attendance/all with /attendance/my fallback) */
   async getUserAttendance(token: string | null, userId: string, month?: number, year?: number) {
     if (!token) return [];
     try {
@@ -919,11 +917,23 @@ class ApiService {
       if (month) params.append('month', String(month));
       if (year) params.append('year', String(year));
 
-      const res = await fetchWithFailover(`/attendance/all?${params.toString()}`, {
+      let res = await fetchWithFailover(`/attendance/all?${params.toString()}`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
+
+      // Fallback to /attendance/my when non-privileged user queries their own history
+      if (!res || !res.ok) {
+        const myParams = new URLSearchParams();
+        if (month) myParams.append('month', String(month));
+        if (year) myParams.append('year', String(year));
+        res = await fetchWithFailover(`/attendance/my?${myParams.toString()}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+
+      if (res && res.ok) {
         const data = await res.json();
         return Array.isArray(data) ? data : (data.records || data.attendance || []);
       }
