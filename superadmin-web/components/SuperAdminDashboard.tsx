@@ -689,6 +689,10 @@ export function SuperAdminDashboard() {
   const [pendingCompanies, setPendingCompanies] = useState<PendingCompanyRecord[]>(MOCK_PENDING_COMPANIES);
   const [templates, setTemplates] = useState<SystemTemplate[]>(INITIAL_TEMPLATES);
   const [loading, setLoading] = useState(false);
+  const [backendSyncStatus, setBackendSyncStatus] = useState<'LIVE' | 'OFFLINE' | 'CHECKING'>('CHECKING');
+  const [backendSyncError, setBackendSyncError] = useState<string>('');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editErrorMsg, setEditErrorMsg] = useState('');
   const [templateTab, setTemplateTab] = useState<'funnel' | 'whatsapp' | 'email'>('funnel');
   const [activeTab, setActiveTab] = useState<'overview' | 'features_hub' | 'company_approvals' | 'keys' | 'templates' | 'whatsapp' | 'pending' | 'employees' | 'expired' | 'coupons' | 'data_retention'>('overview');
 
@@ -1217,15 +1221,22 @@ export function SuperAdminDashboard() {
         if (compRes.ok) {
           const data = await compRes.json();
           if (Array.isArray(data) && data.length > 0) {
-            const overrides = typeof window !== 'undefined' ? JSON.parse(localStorage.getItem('das_crm_company_expiry_overrides') || '{}') : {};
+            if (typeof window !== 'undefined') {
+              try {
+                localStorage.removeItem('das_crm_company_expiry_overrides');
+              } catch (_) {}
+            }
             const formatted = data.map((c: any) => {
               const compEmps = mergeCompanyEmployees(c.id, c.users || c.employees || []);
               const seatsUsed = Math.max(compEmps.length, c.seatsUsed ?? 0, 1);
               const totalUsersCount = Math.max(compEmps.length, c.totalUsersCount ?? 0, 1);
-              const ov = overrides[c.id] || overrides[c.registrationKey];
-              const effectiveExpiry = ov?.expiryDate || c.expiryDate;
-              const isExpired = ov !== undefined ? ov.isExpired : (c.isExpired || (effectiveExpiry && new Date(effectiveExpiry.includes('T') ? effectiveExpiry : `${effectiveExpiry}T23:59:59`) < new Date()));
-              const trialDaysLeft = ov?.trialDaysLeft !== undefined ? ov.trialDaysLeft : c.trialDaysLeft;
+              const effectiveExpiry = c.expiryDate;
+              const isExpired = Boolean(
+                c.isExpired ||
+                (effectiveExpiry &&
+                  new Date(effectiveExpiry.includes('T') ? effectiveExpiry : `${effectiveExpiry}T23:59:59.999Z`) < new Date())
+              );
+              const trialDaysLeft = c.trialDaysLeft ?? c.validityDays ?? 0;
 
               return {
                 ...c,
@@ -1242,6 +1253,8 @@ export function SuperAdminDashboard() {
             });
             setCompanies(formatted);
             setSelectedCompanyId(prev => (prev && formatted.some((c: any) => c.id === prev) ? prev : formatted[0].id));
+            setBackendSyncStatus('LIVE');
+            setBackendSyncError('');
             companiesLoaded = true;
             break;
           }
@@ -1252,22 +1265,24 @@ export function SuperAdminDashboard() {
     }
 
     if (!companiesLoaded) {
+      setBackendSyncStatus('OFFLINE');
+      setBackendSyncError('Cannot reach backend database — displayed validity/snapshot may be out of sync with live PostgreSQL.');
       setCompanies(prev => {
-        const overrides = typeof window !== 'undefined' ? JSON.parse(localStorage.getItem('das_crm_company_expiry_overrides') || '{}') : {};
         const list = prev.length > 0 ? prev : MOCK_DEMO_COMPANIES;
         return list.map(c => {
           const compEmps = mergeCompanyEmployees(c.id, []);
           const count = Math.max(compEmps.length, c.seatsUsed ?? 0, 1);
-          const ov = overrides[c.id] || overrides[c.registrationKey];
-          const effectiveExpiry = ov?.expiryDate || c.expiryDate;
-          const isExpired = ov !== undefined ? ov.isExpired : (c.isExpired || (effectiveExpiry && new Date(effectiveExpiry.includes('T') ? effectiveExpiry : `${effectiveExpiry}T23:59:59`) < new Date()));
-          const trialDaysLeft = ov?.trialDaysLeft !== undefined ? ov.trialDaysLeft : c.trialDaysLeft;
+          const effectiveExpiry = c.expiryDate;
+          const isExpired = Boolean(
+            c.isExpired ||
+            (effectiveExpiry &&
+              new Date(effectiveExpiry.includes('T') ? effectiveExpiry : `${effectiveExpiry}T23:59:59.999Z`) < new Date())
+          );
 
           return {
             ...c,
             expiryDate: effectiveExpiry,
             isExpired,
-            trialDaysLeft,
             isActive: isExpired ? false : (c.isActive !== false),
             seatsUsed: count,
             totalUsersCount: count,
@@ -1686,6 +1701,7 @@ export function SuperAdminDashboard() {
   const handleOpenEditModal = (comp: CompanyRecord, initialTab: 'general' | 'email' | 'whatsapp' | 'ai' = 'general') => {
     setEditingCompany(comp);
     setEditModalTab(initialTab);
+    setEditErrorMsg('');
 
     // General
     setEditName(comp.name);
@@ -1718,16 +1734,21 @@ export function SuperAdminDashboard() {
 
   const handleSaveCompanyEdit = async () => {
     if (!editingCompany) return;
-    const isNowExpired = editExpiryDate ? new Date(editExpiryDate) < new Date() : false;
-    const daysLeft = editExpiryDate
-      ? Math.max(0, Math.ceil((new Date(editExpiryDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
+    setEditSaving(true);
+    setEditErrorMsg('');
+
+    const cleanExpiry = editExpiryDate ? (editExpiryDate.includes('T') ? editExpiryDate.split('T')[0] : editExpiryDate) : '';
+    const targetExpiryMs = cleanExpiry ? new Date(`${cleanExpiry}T23:59:59.999Z`).getTime() : 0;
+    const isNowExpired = cleanExpiry ? targetExpiryMs < Date.now() : false;
+    const daysLeft = cleanExpiry
+      ? Math.max(0, Math.ceil((targetExpiryMs - Date.now()) / (1000 * 60 * 60 * 24)))
       : 0;
 
     const payload = {
       name: editName,
       plan: editPlan,
       seatsAllocated: editSeats,
-      expiryDate: editExpiryDate,
+      expiryDate: cleanExpiry || editExpiryDate,
       isActive: editIsActive,
       emailConfig: {
         enabled: editEmailEnabled,
@@ -1748,13 +1769,50 @@ export function SuperAdminDashboard() {
       },
     };
 
-    // Immediate UI update
+    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+    const endpoints = [
+      `${apiBase}/auth/super-admin/companies/${editingCompany.id}`,
+      `/api/super-admin/companies/${editingCompany.id}`,
+    ];
+
+    let saved = false;
+    let lastError = '';
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.persistedToDb !== false) {
+          saved = true;
+          break;
+        }
+        if (data?.error || data?.message) {
+          lastError = data.error || data.message;
+        }
+      } catch (err: any) {
+        lastError = err?.message || 'Backend unreachable';
+      }
+    }
+
+    if (!saved) {
+      setEditSaving(false);
+      setEditErrorMsg(lastError || 'Could not save company plan/expiry to database. Check backend connection.');
+      return;
+    }
+
     setCompanies(prev => prev.map(c => c.id === editingCompany.id ? {
       ...c,
       name: editName,
       plan: editPlan,
       seatsAllocated: editSeats,
-      expiryDate: editExpiryDate,
+      expiryDate: cleanExpiry || editExpiryDate,
       isActive: editIsActive,
       isExpired: isNowExpired,
       trialDaysLeft: daysLeft,
@@ -1780,24 +1838,9 @@ export function SuperAdminDashboard() {
       },
     } : c));
 
+    setEditSaving(false);
     setEditModalOpen(false);
-
-    // Backend database update
-    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-    try {
-      await fetch(`${apiBase}/auth/super-admin/companies/${editingCompany.id}`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify(payload),
-      });
-      await fetchBackendData();
-    } catch (err) {
-      console.warn('Backend database update error:', err);
-    }
+    fetchBackendData().catch(() => {});
   };
 
   const handleToggleInstantFeature = async (companyId: string, feature: 'email' | 'whatsapp' | 'ai', nextState: boolean) => {
@@ -3817,6 +3860,22 @@ export function SuperAdminDashboard() {
               </div>
             </div>
 
+            {backendSyncStatus === 'OFFLINE' && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between gap-3 flex-wrap">
+                <span className="flex items-center gap-2 font-bold">
+                  <AlertCircle size={14} className="shrink-0 text-rose-500" />
+                  {backendSyncError || 'Backend server unreachable — displayed expiry & key dates are cached/demo defaults and NOT live PostgreSQL values.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 font-extrabold text-[11px] border border-rose-500/30 cursor-pointer"
+                >
+                  Retry Connection
+                </button>
+              </div>
+            )}
+
             {/* Active Company Status, Plan Details & Expiry Information Bar */}
             {activeComp && (() => {
               const planMeta = getPlanMeta(activeComp.plan);
@@ -3845,10 +3904,25 @@ export function SuperAdminDashboard() {
                             <span className={`w-1.5 h-1.5 rounded-full ${subStatus.dotCls}`} />
                             {subStatus.label}
                           </span>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                            Live Auto-Sync
-                          </span>
+                          {backendSyncStatus === 'LIVE' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                              Live DB Synced
+                            </span>
+                          ) : backendSyncStatus === 'CHECKING' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/20">
+                              <RefreshCw size={10} className="animate-spin" />
+                              Connecting DB...
+                            </span>
+                          ) : (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30"
+                              title={backendSyncError || 'Backend unreachable'}
+                            >
+                              <AlertCircle size={10} className="text-rose-500" />
+                              Backend Disconnected (Offline Snapshot)
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-3 text-xs text-muted-foreground font-mono flex-wrap">
                           <span className="flex items-center gap-1">
@@ -5172,6 +5246,13 @@ export function SuperAdminDashboard() {
               </div>
             )}
 
+            {editErrorMsg && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 font-bold flex items-center gap-2">
+                <AlertCircle size={14} className="text-rose-500 shrink-0" />
+                {editErrorMsg}
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-3 pt-3 border-t border-border flex-wrap">
               {editingCompany && (
                 <div className="flex items-center gap-2">
@@ -5202,8 +5283,12 @@ export function SuperAdminDashboard() {
                 <button onClick={() => setEditModalOpen(false)} className="px-4 py-2 bg-muted text-muted-foreground hover:text-foreground rounded-xl text-xs font-bold">
                   Cancel
                 </button>
-                <button onClick={handleSaveCompanyEdit} className="btn-primary text-xs px-6 py-2.5 shadow-lg bg-gradient-to-r from-cyan-600 to-indigo-600 text-white font-extrabold">
-                  Save Company Features & Quotas ✓
+                <button
+                  onClick={handleSaveCompanyEdit}
+                  disabled={editSaving}
+                  className="btn-primary text-xs px-6 py-2.5 shadow-lg bg-gradient-to-r from-cyan-600 to-indigo-600 text-white font-extrabold disabled:opacity-50"
+                >
+                  {editSaving ? 'Saving to Database...' : 'Save Company Features & Quotas ✓'}
                 </button>
               </div>
             </div>

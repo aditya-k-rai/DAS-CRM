@@ -865,12 +865,16 @@ export class AuthService {
         }
         const orgSub = organization?.subscription;
         const orgSettings = (organization?.settings as any) || {};
-        const effExpiry = orgSub?.expiresAt || orgSub?.trialExpiresAt || (orgSettings.expiryDate ? new Date(orgSettings.expiryDate) : null);
+        const rawSettingsExpiry = orgSettings.expiryDate
+          ? new Date(String(orgSettings.expiryDate).includes('T') ? orgSettings.expiryDate : `${orgSettings.expiryDate}T23:59:59.999Z`)
+          : null;
+        const effExpiry = orgSub?.expiresAt || orgSub?.trialExpiresAt || rawSettingsExpiry;
         const isPlanActive = effExpiry ? new Date(effExpiry) > new Date() : (organization?.isActive !== false);
 
         if (companyKey.expiresAt && companyKey.expiresAt < new Date() && !isPlanActive) {
+          const expLabel = (effExpiry || companyKey.expiresAt).toISOString().split('T')[0];
           throw new ForbiddenException(
-            `Company Key "${cleanKey}" is expired. Contact Super Admin to renew your plan.`,
+            `Company Key "${cleanKey}" has expired (${expLabel}). Contact Super Admin to renew your plan.`,
           );
         } else if (companyKey.expiresAt && companyKey.expiresAt < new Date() && isPlanActive && effExpiry) {
           this.prisma.companyRegistrationKey.update({
@@ -904,12 +908,16 @@ export class AuthService {
           }
           const orgSub = organization?.subscription;
           const orgSettings = (organization?.settings as any) || {};
-          const effExpiry = orgSub?.expiresAt || orgSub?.trialExpiresAt || (orgSettings.expiryDate ? new Date(orgSettings.expiryDate) : null);
+          const rawSettingsExpiry = orgSettings.expiryDate
+            ? new Date(String(orgSettings.expiryDate).includes('T') ? orgSettings.expiryDate : `${orgSettings.expiryDate}T23:59:59.999Z`)
+            : null;
+          const effExpiry = orgSub?.expiresAt || orgSub?.trialExpiresAt || rawSettingsExpiry;
           const isPlanActive = effExpiry ? new Date(effExpiry) > new Date() : (organization?.isActive !== false);
 
           if (userKey.expiresAt && userKey.expiresAt < new Date() && !isPlanActive) {
+            const expLabel = (effExpiry || userKey.expiresAt).toISOString().split('T')[0];
             throw new ForbiddenException(
-              `User Invite Key "${cleanKey}" is expired. Contact your Tenant Admin.`,
+              `User Invite Key "${cleanKey}" has expired (${expLabel}). Contact your Tenant Admin.`,
             );
           } else if (userKey.expiresAt && userKey.expiresAt < new Date() && isPlanActive && effExpiry) {
             this.prisma.userInviteKey.update({
@@ -1111,8 +1119,9 @@ export class AuthService {
     }));
 
     const now = new Date();
-    const effectiveExpiry = subscription?.expiresAt || subscription?.trialExpiresAt || (orgSettings.expiryDate ? new Date(orgSettings.expiryDate.includes('T') ? orgSettings.expiryDate : `${orgSettings.expiryDate}T23:59:59.999Z`) : null);
+    const effectiveExpiry = subscription?.expiresAt || subscription?.trialExpiresAt || (orgSettings.expiryDate ? new Date(String(orgSettings.expiryDate).includes('T') ? orgSettings.expiryDate : `${orgSettings.expiryDate}T23:59:59.999Z`) : null);
     const isOrgPlanActive = effectiveExpiry ? new Date(effectiveExpiry) > now : (selectedOrg.isActive !== false);
+    const expiryIsoLabel = effectiveExpiry ? new Date(effectiveExpiry).toISOString().split('T')[0] : null;
 
     // Check key revocation / expiry
     if (resolvedCompanyKey) {
@@ -1121,7 +1130,10 @@ export class AuthService {
       }
       const keyExpired = resolvedCompanyKey.expiresAt && resolvedCompanyKey.expiresAt < now;
       if (keyExpired && !isOrgPlanActive) {
-        throw new ForbiddenException('Company Key has expired. Contact Super Admin to renew your plan.');
+        const expDateNote = expiryIsoLabel || new Date(resolvedCompanyKey.expiresAt!).toISOString().split('T')[0];
+        throw new ForbiddenException(
+          `Company Key has expired on ${expDateNote}. Contact Super Admin to renew your plan.`,
+        );
       } else if (keyExpired && isOrgPlanActive && effectiveExpiry) {
         // Auto-heal / synchronize key in database with active renewed subscription
         this.prisma.companyRegistrationKey.update({
@@ -1138,7 +1150,8 @@ export class AuthService {
       }
       const userKeyExpired = resolvedUserKey.expiresAt && resolvedUserKey.expiresAt < now;
       if (userKeyExpired && !isOrgPlanActive) {
-        throw new ForbiddenException('Staff Invite Key has expired.');
+        const expDateNote = expiryIsoLabel || new Date(resolvedUserKey.expiresAt).toISOString().split('T')[0];
+        throw new ForbiddenException(`Staff Invite Key has expired on ${expDateNote}.`);
       } else if (userKeyExpired && isOrgPlanActive && effectiveExpiry) {
         this.prisma.userInviteKey.update({
           where: { id: resolvedUserKey.id },
@@ -1156,7 +1169,11 @@ export class AuthService {
     }
 
     if (!isOrgPlanActive || (subscription && subscription.isActive === false && subscription.isTrialActive === false)) {
-      throw new ForbiddenException('Company subscription plan is not active. Contact Super Admin to renew your plan.');
+      throw new ForbiddenException(
+        expiryIsoLabel
+          ? `Company subscription plan expired on ${expiryIsoLabel}. Contact Super Admin to renew your plan.`
+          : 'Company subscription plan is not active. Contact Super Admin to renew your plan.',
+      );
     }
 
     // ──────────────────────────────────────────────────────────

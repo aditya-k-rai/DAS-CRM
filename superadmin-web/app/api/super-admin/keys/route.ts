@@ -10,7 +10,7 @@ export async function GET(req: Request) {
     if (authHeader) headers['Authorization'] = authHeader;
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     const res = await fetch(`${backendUrl}/auth/super-admin/keys`, {
       headers,
@@ -20,29 +20,25 @@ export async function GET(req: Request) {
 
     if (res.ok) {
       const data = await res.json();
-      if (data && data.companyKeys && data.companyKeys.length > 0) {
-        return NextResponse.json(data);
-      }
+      return NextResponse.json(data, {
+        headers: { 'X-Data-Source': 'backend-db' },
+      });
     }
-  } catch (err) {
-    // Network or timeout error
+    const errBody = await res.json().catch(() => ({}));
+    return NextResponse.json(
+      {
+        error: errBody?.message || errBody?.error || `Backend returned HTTP ${res.status}`,
+        code: 'BACKEND_ERROR',
+      },
+      { status: res.status || 502 },
+    );
+  } catch (err: any) {
+    return NextResponse.json(
+      {
+        error: err?.message || 'Backend database unreachable. Cannot load live keys.',
+        code: 'BACKEND_UNREACHABLE',
+      },
+      { status: 503 },
+    );
   }
-
-  const companies = getStoredCompanies();
-  const companyKeys = companies.map(c => ({
-    id: `key_${c.id}`,
-    key: c.registrationKey || 'ADOR-EC-7187',
-    companyName: c.name,
-    planTier: c.plan,
-    memberLimit: c.seatsAllocated || 18,
-    validityDays: c.validityDays || 30,
-    status: c.isExpired ? 'EXPIRED' : 'ACTIVE',
-    expiresAt: c.expiryDate ? `${c.expiryDate}T23:59:59.000Z` : new Date(Date.now() + 30 * 86400000).toISOString(),
-    createdAt: c.createdAt,
-  }));
-
-  return NextResponse.json({
-    companyKeys,
-    userKeys: [],
-  });
 }

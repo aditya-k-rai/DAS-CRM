@@ -13,10 +13,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
       return NextResponse.json({ error: 'expiryDate is required' }, { status: 400 });
     }
 
-    // 1. Update internal shared store
-    const updated = updateStoredCompanyExpiry(id, expiryDate);
-
-    // 2. Forward to NestJS backend (allow 15s for cloud cold start / pooler wake-up)
+    // Forward to NestJS backend (allow 15s for cloud cold start / pooler wake-up)
     const authHeader = req.headers.get('authorization');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authHeader) headers['Authorization'] = authHeader;
@@ -35,6 +32,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 
       if (res.ok) {
         const backendData = await res.json();
+        updateStoredCompanyExpiry(id, backendData?.expiryDate || expiryDate);
         return NextResponse.json({ ...backendData, persistedToDb: true });
       }
       const errData = await res.json().catch(() => ({}));
@@ -45,20 +43,16 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
         },
         { status: res.status },
       );
-    } catch (err) {
-      // Backend timeout / offline - proceed with updated in-memory store
+    } catch (err: any) {
+      return NextResponse.json(
+        {
+          error: err?.message || 'Backend database unreachable — expiry extension was NOT saved to PostgreSQL.',
+          code: 'BACKEND_UNREACHABLE',
+          persistedToDb: false,
+        },
+        { status: 503 },
+      );
     }
-
-    return NextResponse.json({
-      success: true,
-      persistedToDb: false,
-      companyId: id,
-      expiryDate: updated?.expiryDate || expiryDate,
-      isExpired: updated?.isExpired ?? false,
-      trialDaysLeft: updated?.trialDaysLeft ?? 30,
-      validityDays: updated?.validityDays ?? 30,
-      message: `Expiry date updated locally (backend unreachable): ${expiryDate}`,
-    });
   } catch (err: any) {
     return NextResponse.json({ error: err?.message || 'Failed to update expiry' }, { status: 500 });
   }

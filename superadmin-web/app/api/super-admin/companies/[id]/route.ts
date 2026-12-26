@@ -159,7 +159,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     if (authHeader) headers['Authorization'] = authHeader;
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     const [companyRes, usersRes] = await Promise.allSettled([
       fetch(`${backendUrl}/auth/super-admin/companies/${id}`, { headers, signal: controller.signal }),
@@ -228,11 +228,17 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         employees: Array.from(combinedEmpsMap.values()),
       });
     }
-  } catch (err) {
-    // Network or timeout error
-  }
 
-  return NextResponse.json(fallback);
+    return NextResponse.json(
+      { error: 'Company details unavailable from backend database.', code: 'BACKEND_ERROR' },
+      { status: 502 },
+    );
+  } catch (err: any) {
+    return NextResponse.json(
+      { error: err?.message || 'Backend database unreachable.', code: 'BACKEND_UNREACHABLE' },
+      { status: 503 },
+    );
+  }
 }
 
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -245,22 +251,33 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authHeader) headers['Authorization'] = authHeader;
 
-    // Forward to backend
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       const res = await fetch(`${backendUrl}/auth/super-admin/companies/${id}`, {
         method: 'PATCH',
         headers,
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
       if (res.ok) {
         const data = await res.json();
-        return NextResponse.json(data);
+        return NextResponse.json({ ...data, persistedToDb: true });
       }
-    } catch (_) {}
-
-    return NextResponse.json({ success: true, id, ...body });
+      const errData = await res.json().catch(() => ({}));
+      return NextResponse.json(
+        { error: errData?.message || `Backend rejected update (HTTP ${res.status})`, persistedToDb: false },
+        { status: res.status },
+      );
+    } catch (err: any) {
+      return NextResponse.json(
+        { error: err?.message || 'Backend database unreachable — changes were NOT saved.', code: 'BACKEND_UNREACHABLE', persistedToDb: false },
+        { status: 503 },
+      );
+    }
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message || 'Failed to patch company' }, { status: 500 });
+    return NextResponse.json({ error: err?.message || 'Failed to patch company', persistedToDb: false }, { status: 500 });
   }
 }
 
@@ -274,22 +291,33 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authHeader) headers['Authorization'] = authHeader;
 
-    // Forward to backend
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       const res = await fetch(`${backendUrl}/auth/super-admin/companies/${id}`, {
         method: 'PUT',
         headers,
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
       if (res.ok) {
         const data = await res.json();
-        return NextResponse.json(data);
+        return NextResponse.json({ ...data, persistedToDb: true });
       }
-    } catch (_) {}
-
-    return NextResponse.json({ success: true, id, ...body });
+      const errData = await res.json().catch(() => ({}));
+      return NextResponse.json(
+        { error: errData?.message || `Backend rejected update (HTTP ${res.status})`, persistedToDb: false },
+        { status: res.status },
+      );
+    } catch (err: any) {
+      return NextResponse.json(
+        { error: err?.message || 'Backend database unreachable — changes were NOT saved.', code: 'BACKEND_UNREACHABLE', persistedToDb: false },
+        { status: 503 },
+      );
+    }
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message || 'Failed to put company' }, { status: 500 });
+    return NextResponse.json({ error: err?.message || 'Failed to put company', persistedToDb: false }, { status: 500 });
   }
 }
 

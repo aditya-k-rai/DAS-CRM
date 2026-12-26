@@ -94,7 +94,16 @@ export class CompanyKeyService {
     return record;
   }
 
-  /** Validate a company registration key — returns the key record or null if not found, revoked, or expired */
+  private parseExpiryDate(raw: any): Date | null {
+    if (!raw) return null;
+    if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
+    const s = String(raw).trim();
+    if (!s) return null;
+    const d = new Date(s.includes('T') ? s : `${s}T23:59:59.999Z`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  /** Validate a company registration key — resolves linked org/subscription expiry consistently */
   async validateCompanyKey(key: string) {
     const cleanKey = (key || '').trim().toUpperCase();
     if (!cleanKey) return null;
@@ -104,14 +113,55 @@ export class CompanyKeyService {
     });
 
     if (!record) return null;
-    // A permanent company key is valid as long as it has not been revoked or expired
     if (record.status === KeyStatus.REVOKED) return null;
-    if (record.expiresAt && record.expiresAt < new Date()) return null;
+
+    const now = new Date();
+
+    if (record.usedByOrganizationId) {
+      const org = await this.prisma.organization.findUnique({
+        where: { id: record.usedByOrganizationId },
+        include: { subscription: true },
+      });
+      if (org) {
+        if (org.isActive === false) return null;
+        const orgSettings = (org.settings as any) || {};
+        const effectiveExpiry =
+          this.parseExpiryDate(org.subscription?.expiresAt) ||
+          this.parseExpiryDate(org.subscription?.trialExpiresAt) ||
+          this.parseExpiryDate(orgSettings.expiryDate) ||
+          this.parseExpiryDate(record.expiresAt);
+
+        if (effectiveExpiry && effectiveExpiry < now) {
+          if (record.status !== KeyStatus.EXPIRED) {
+            this.prisma.companyRegistrationKey.update({
+              where: { id: record.id },
+              data: { status: KeyStatus.EXPIRED, expiresAt: effectiveExpiry },
+            }).catch(() => null);
+          }
+          return null;
+        }
+
+        if (
+          effectiveExpiry &&
+          effectiveExpiry > now &&
+          ((record.expiresAt && record.expiresAt < now) || record.status !== KeyStatus.ACTIVE)
+        ) {
+          const diffDays = Math.max(1, Math.ceil((effectiveExpiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+          return this.prisma.companyRegistrationKey.update({
+            where: { id: record.id },
+            data: { expiresAt: effectiveExpiry, validityDays: diffDays, status: KeyStatus.ACTIVE },
+          });
+        }
+        return record;
+      }
+    }
+
+    if (record.expiresAt && record.expiresAt < now) return null;
 
     return record;
   }
 
-  /** Validate a user invite key — returns the key record or null */
+  /** Validate a user invite key — resolves linked org/subscription expiry consistently */
   async validateUserKey(key: string) {
     const cleanKey = (key || '').trim().toUpperCase();
     if (!cleanKey) return null;
@@ -121,8 +171,37 @@ export class CompanyKeyService {
     });
 
     if (!record) return null;
+    if (record.status === KeyStatus.REVOKED) return null;
+
+    const now = new Date();
+    if (record.organizationId) {
+      const org = await this.prisma.organization.findUnique({
+        where: { id: record.organizationId },
+        include: { subscription: true },
+      });
+      if (org) {
+        if (org.isActive === false) return null;
+        const orgSettings = (org.settings as any) || {};
+        const effectiveExpiry =
+          this.parseExpiryDate(org.subscription?.expiresAt) ||
+          this.parseExpiryDate(org.subscription?.trialExpiresAt) ||
+          this.parseExpiryDate(orgSettings.expiryDate) ||
+          this.parseExpiryDate(record.expiresAt);
+
+        if (effectiveExpiry && effectiveExpiry < now) return null;
+        if (record.status === KeyStatus.USED) return null;
+        if (effectiveExpiry && effectiveExpiry > now && (record.expiresAt < now || record.status !== KeyStatus.ACTIVE)) {
+          return this.prisma.userInviteKey.update({
+            where: { id: record.id },
+            data: { expiresAt: effectiveExpiry, status: KeyStatus.ACTIVE },
+          });
+        }
+        return record;
+      }
+    }
+
     if (record.status !== KeyStatus.ACTIVE) return null;
-    if (record.expiresAt < new Date()) return null;
+    if (record.expiresAt < now) return null;
 
     return record;
   }
@@ -151,11 +230,52 @@ export class CompanyKeyService {
     });
   }
 
-  /** Get all company registration keys */
+  /** Get all company registration keys synchronized with live subscription expiry */
   async getAllCompanyKeys() {
-    return this.prisma.companyRegistrationKey.findMany({
-      orderBy: { createdAt: 'desc' },
-      include: { createdBy: { select: { id: true, name: true, email: true } } },
+    const [keys, orgs] = await Promise.all([
+      this.prisma.companyRegistrationKey.findMany({
+        orderBy: { createdAt: 'desc' },
+        include: { createdBy: { select: { id: true, name: true, email: true } } },
+      }),
+      this.prisma.organization.findMany({
+        include: { subscription: true },
+      }),
+    ]);
+
+    const orgById = new Map<string, any>();
+    const orgByKey = new Map<string, any>();
+    for (const o of orgs) {
+      orgById.set(o.id, o);
+      if (o.registrationKeyId) orgByKey.set(o.registrationKeyId.toUpperCase(), o);
+      const settingsKey = (o.settings as any)?.registrationKey;
+      if (settingsKey) orgByKey.set(String(settingsKey).toUpperCase(), o);
+    }
+
+    const nowMs = Date.now();
+    return keys.map((k) => {
+      const org = (k.usedByOrganizationId ? orgById.get(k.usedByOrganizationId) : null) || orgByKey.get(k.key.toUpperCase());
+      const orgSettings = (org?.settings as any) || {};
+      const effExp =
+        this.parseExpiryDate(org?.subscription?.expiresAt) ||
+        this.parseExpiryDate(org?.subscription?.trialExpiresAt) ||
+        this.parseExpiryDate(orgSettings.expiryDate) ||
+        this.parseExpiryDate(k.expiresAt);
+      const isExpired = effExp ? effExp.getTime() < nowMs : false;
+      const liveDays = effExp ? Math.max(0, Math.ceil((effExp.getTime() - nowMs) / (1000 * 60 * 60 * 24))) : k.validityDays;
+      const liveStatus =
+        k.status === KeyStatus.REVOKED
+          ? KeyStatus.REVOKED
+          : isExpired
+          ? KeyStatus.EXPIRED
+          : KeyStatus.ACTIVE;
+
+      return {
+        ...k,
+        expiresAt: effExp ? effExp.toISOString() : k.expiresAt,
+        validityDays: liveDays,
+        status: liveStatus,
+        isExpired,
+      };
     });
   }
 

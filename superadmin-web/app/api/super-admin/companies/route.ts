@@ -20,7 +20,7 @@ export async function GET(req: Request) {
 
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
+      if (Array.isArray(data)) {
         const mapped = data.map((c: any) => {
           const seatsUsed = Math.max(c.seatsUsed ?? 0, 1);
           const totalUsersCount = Math.max(c.totalUsersCount ?? 0, 1);
@@ -30,12 +30,26 @@ export async function GET(req: Request) {
             totalUsersCount,
           };
         });
-        return NextResponse.json(mapped);
+        return NextResponse.json(mapped, {
+          headers: { 'X-Data-Source': 'backend-db' },
+        });
       }
     }
-  } catch (err) {
-    // Network or timeout error - return fallback live company data
+    const errBody = await res.json().catch(() => ({}));
+    return NextResponse.json(
+      {
+        error: errBody?.message || errBody?.error || `Backend returned HTTP ${res.status}`,
+        code: 'BACKEND_ERROR',
+      },
+      { status: res.status || 502 },
+    );
+  } catch (err: any) {
+    return NextResponse.json(
+      {
+        error: err?.message || 'Backend database unreachable. Cannot verify live company validity.',
+        code: 'BACKEND_UNREACHABLE',
+      },
+      { status: 503 },
+    );
   }
-
-  return NextResponse.json(getStoredCompanies());
 }
