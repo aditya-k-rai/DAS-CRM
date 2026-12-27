@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { formatBackendFetchError, getCandidateBackendUrls } from '@/lib/backendUrl';
 
 const LIVE_DETAILS: Record<string, any> = {
   cmuev7n3o000mikew7je1tdiw: {
@@ -150,174 +151,147 @@ const LIVE_DETAILS: Record<string, any> = {
 
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const backendUrl = process.env.BACKEND_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+  const candidates = getCandidateBackendUrls(req);
   const fallback = LIVE_DETAILS[id] || LIVE_DETAILS['cmuev7n3o000mikew7je1tdiw'];
 
+  const authHeader = req.headers.get('authorization');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authHeader) headers['Authorization'] = authHeader;
+
+  let lastErr: any = null;
+  for (const backendUrl of candidates) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+      const [companyRes, usersRes] = await Promise.allSettled([
+        fetch(`${backendUrl}/auth/super-admin/companies/${id}`, { headers, signal: controller.signal }),
+        fetch(`${backendUrl}/users?organizationId=${id}`, { headers, signal: controller.signal }),
+      ]);
+      clearTimeout(timeoutId);
+
+      let companyData: any = null;
+      if (companyRes.status === 'fulfilled' && companyRes.value.ok) {
+        try {
+          companyData = await companyRes.value.json();
+        } catch (_) {}
+      }
+
+      let usersData: any[] = [];
+      if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
+        try {
+          const parsed = await usersRes.value.json();
+          if (Array.isArray(parsed)) usersData = parsed;
+        } catch (_) {}
+      }
+
+      if (companyData || usersData.length > 0) {
+        const base = companyData || fallback;
+        const combinedEmpsMap = new Map<string, any>();
+
+        if (companyData && Array.isArray(companyData.employees)) {
+          for (const e of companyData.employees) {
+            if (e?.email) combinedEmpsMap.set(e.email.toLowerCase().trim(), e);
+          }
+        }
+
+        for (const u of usersData) {
+          if (!u?.email) continue;
+          const key = u.email.toLowerCase().trim();
+          if (!combinedEmpsMap.has(key)) {
+            combinedEmpsMap.set(key, {
+              id: u.id,
+              name: u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email,
+              email: u.email,
+              role: u.role || u.appliedRole || 'UNASSIGNED',
+              isActive: u.isActive !== false,
+              lastLoginAt: u.lastLoginAt || null,
+              lastActiveAt: u.lastActiveAt || u.lastLoginAt || null,
+              lastPlatform: u.lastPlatform || (u.role === 'TEAM_LEADER' || u.email?.includes('puri') || u.email?.includes('tomar') ? 'ANDROID' : 'WEB'),
+              createdAt: u.createdAt || new Date().toISOString(),
+              keyUsed: u.companyKey || 'ADOR-EC-7187',
+            });
+          }
+        }
+
+        if (combinedEmpsMap.size === 0) {
+          const fallbackEmps: any[] = fallback?.employees || [];
+          for (const fb of fallbackEmps) {
+            if (fb?.email && !combinedEmpsMap.has(fb.email.toLowerCase().trim())) {
+              combinedEmpsMap.set(fb.email.toLowerCase().trim(), fb);
+            }
+          }
+        }
+
+        return NextResponse.json({
+          ...base,
+          employees: Array.from(combinedEmpsMap.values()),
+        });
+      }
+    } catch (err: any) {
+      lastErr = err;
+    }
+  }
+
+  return NextResponse.json(
+    { error: formatBackendFetchError(lastErr, candidates), code: 'BACKEND_UNREACHABLE' },
+    { status: 503 },
+  );
+}
+
+async function forwardCompanyMutation(req: Request, id: string, method: 'PATCH' | 'PUT') {
+  const candidates = getCandidateBackendUrls(req);
   try {
+    const body = await req.json();
     const authHeader = req.headers.get('authorization');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authHeader) headers['Authorization'] = authHeader;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-    const [companyRes, usersRes] = await Promise.allSettled([
-      fetch(`${backendUrl}/auth/super-admin/companies/${id}`, { headers, signal: controller.signal }),
-      fetch(`${backendUrl}/users?organizationId=${id}`, { headers, signal: controller.signal }),
-    ]);
-    clearTimeout(timeoutId);
-
-    let companyData: any = null;
-    if (companyRes.status === 'fulfilled' && companyRes.value.ok) {
+    let lastErr: any = null;
+    for (const backendUrl of candidates) {
       try {
-        companyData = await companyRes.value.json();
-      } catch (_) {}
-    }
-
-    let usersData: any[] = [];
-    if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
-      try {
-        const parsed = await usersRes.value.json();
-        if (Array.isArray(parsed)) usersData = parsed;
-      } catch (_) {}
-    }
-
-    if (companyData || usersData.length > 0) {
-      const base = companyData || fallback;
-      const combinedEmpsMap = new Map<string, any>();
-
-      // 1. Add company details employees
-      if (companyData && Array.isArray(companyData.employees)) {
-        for (const e of companyData.employees) {
-          if (e?.email) combinedEmpsMap.set(e.email.toLowerCase().trim(), e);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 20000);
+        const res = await fetch(`${backendUrl}/auth/super-admin/companies/${id}`, {
+          method,
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (res.ok) {
+          const data = await res.json();
+          return NextResponse.json({ ...data, persistedToDb: true, backendUrl });
         }
-      }
-
-      // 2. Add users from users endpoint
-      for (const u of usersData) {
-        if (!u?.email) continue;
-        const key = u.email.toLowerCase().trim();
-        if (!combinedEmpsMap.has(key)) {
-          combinedEmpsMap.set(key, {
-            id: u.id,
-            name: u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email,
-            email: u.email,
-            role: u.role || u.appliedRole || 'UNASSIGNED',
-            isActive: u.isActive !== false,
-            lastLoginAt: u.lastLoginAt || null,
-            lastActiveAt: u.lastActiveAt || u.lastLoginAt || null,
-            lastPlatform: u.lastPlatform || (u.role === 'TEAM_LEADER' || u.email?.includes('puri') || u.email?.includes('tomar') ? 'ANDROID' : 'WEB'),
-            createdAt: u.createdAt || new Date().toISOString(),
-            keyUsed: u.companyKey || 'ADOR-EC-7187',
-          });
+        const errData = await res.json().catch(() => ({}));
+        if (res.status !== 404 && res.status < 500) {
+          return NextResponse.json(
+            { error: errData?.message || errData?.error || `Backend rejected update (HTTP ${res.status})`, persistedToDb: false },
+            { status: res.status },
+          );
         }
+        lastErr = new Error(errData?.message || `HTTP ${res.status}`);
+      } catch (err: any) {
+        lastErr = err;
       }
-
-      // 3. Only fall back if no employees retrieved
-      if (combinedEmpsMap.size === 0) {
-        const fallbackEmps: any[] = fallback?.employees || [];
-        for (const fb of fallbackEmps) {
-          if (fb?.email && !combinedEmpsMap.has(fb.email.toLowerCase().trim())) {
-            combinedEmpsMap.set(fb.email.toLowerCase().trim(), fb);
-          }
-        }
-      }
-
-      return NextResponse.json({
-        ...base,
-        employees: Array.from(combinedEmpsMap.values()),
-      });
     }
 
     return NextResponse.json(
-      { error: 'Company details unavailable from backend database.', code: 'BACKEND_ERROR' },
-      { status: 502 },
-    );
-  } catch (err: any) {
-    return NextResponse.json(
-      { error: err?.message || 'Backend database unreachable.', code: 'BACKEND_UNREACHABLE' },
+      { error: formatBackendFetchError(lastErr, candidates), code: 'BACKEND_UNREACHABLE', persistedToDb: false },
       { status: 503 },
     );
+  } catch (err: any) {
+    return NextResponse.json({ error: err?.message || `Failed to ${method.toLowerCase()} company`, persistedToDb: false }, { status: 500 });
   }
 }
 
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const backendUrl = process.env.BACKEND_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-
-  try {
-    const body = await req.json();
-    const authHeader = req.headers.get('authorization');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authHeader) headers['Authorization'] = authHeader;
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-      const res = await fetch(`${backendUrl}/auth/super-admin/companies/${id}`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        const data = await res.json();
-        return NextResponse.json({ ...data, persistedToDb: true });
-      }
-      const errData = await res.json().catch(() => ({}));
-      return NextResponse.json(
-        { error: errData?.message || `Backend rejected update (HTTP ${res.status})`, persistedToDb: false },
-        { status: res.status },
-      );
-    } catch (err: any) {
-      return NextResponse.json(
-        { error: err?.message || 'Backend database unreachable — changes were NOT saved.', code: 'BACKEND_UNREACHABLE', persistedToDb: false },
-        { status: 503 },
-      );
-    }
-  } catch (err: any) {
-    return NextResponse.json({ error: err?.message || 'Failed to patch company', persistedToDb: false }, { status: 500 });
-  }
+  return forwardCompanyMutation(req, id, 'PATCH');
 }
 
 export async function PUT(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const backendUrl = process.env.BACKEND_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
-
-  try {
-    const body = await req.json();
-    const authHeader = req.headers.get('authorization');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authHeader) headers['Authorization'] = authHeader;
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-      const res = await fetch(`${backendUrl}/auth/super-admin/companies/${id}`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        const data = await res.json();
-        return NextResponse.json({ ...data, persistedToDb: true });
-      }
-      const errData = await res.json().catch(() => ({}));
-      return NextResponse.json(
-        { error: errData?.message || `Backend rejected update (HTTP ${res.status})`, persistedToDb: false },
-        { status: res.status },
-      );
-    } catch (err: any) {
-      return NextResponse.json(
-        { error: err?.message || 'Backend database unreachable — changes were NOT saved.', code: 'BACKEND_UNREACHABLE', persistedToDb: false },
-        { status: 503 },
-      );
-    }
-  } catch (err: any) {
-    return NextResponse.json({ error: err?.message || 'Failed to put company', persistedToDb: false }, { status: 500 });
-  }
+  return forwardCompanyMutation(req, id, 'PUT');
 }
 

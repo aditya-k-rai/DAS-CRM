@@ -691,8 +691,61 @@ export function SuperAdminDashboard() {
   const [loading, setLoading] = useState(false);
   const [backendSyncStatus, setBackendSyncStatus] = useState<'LIVE' | 'OFFLINE' | 'CHECKING'>('CHECKING');
   const [backendSyncError, setBackendSyncError] = useState<string>('');
+  const [customBackendUrl, setCustomBackendUrl] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('das_crm_superadmin_api_url') || '';
+    }
+    return '';
+  });
+  const [gatewayUrlDraft, setGatewayUrlDraft] = useState<string>('');
+  const [showGatewayConfig, setShowGatewayConfig] = useState<boolean>(false);
   const [editSaving, setEditSaving] = useState(false);
   const [editErrorMsg, setEditErrorMsg] = useState('');
+
+  const normalizeApiBaseInput = (raw: string): string => {
+    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    return trimmed.endsWith('/api/v1') ? trimmed : `${trimmed}/api/v1`;
+  };
+
+  const getActiveApiBase = (): string => {
+    if (customBackendUrl && /^https?:\/\//i.test(customBackendUrl.trim())) {
+      return normalizeApiBaseInput(customBackendUrl);
+    }
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('das_crm_superadmin_api_url');
+      if (saved && /^https?:\/\//i.test(saved.trim())) {
+        return normalizeApiBaseInput(saved);
+      }
+    }
+    return normalizeApiBaseInput(process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1');
+  };
+
+  const buildBackendHeaders = (): Record<string, string> => {
+    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const custom = customBackendUrl || (typeof window !== 'undefined' ? localStorage.getItem('das_crm_superadmin_api_url') || '' : '');
+    if (custom && /^https?:\/\//i.test(custom.trim())) {
+      headers['x-backend-url'] = normalizeApiBaseInput(custom);
+    }
+    return headers;
+  };
+
+  const handleSaveGatewayUrl = async (urlToSave: string) => {
+    const normalized = normalizeApiBaseInput(urlToSave);
+    if (typeof window !== 'undefined') {
+      if (normalized) {
+        localStorage.setItem('das_crm_superadmin_api_url', normalized);
+      } else {
+        localStorage.removeItem('das_crm_superadmin_api_url');
+      }
+    }
+    setCustomBackendUrl(normalized);
+    setShowGatewayConfig(false);
+    setBackendSyncStatus('CHECKING');
+    await fetchBackendData(normalized);
+  };
   const [templateTab, setTemplateTab] = useState<'funnel' | 'whatsapp' | 'email'>('funnel');
   const [activeTab, setActiveTab] = useState<'overview' | 'features_hub' | 'company_approvals' | 'keys' | 'templates' | 'whatsapp' | 'pending' | 'employees' | 'expired' | 'coupons' | 'data_retention'>('overview');
 
@@ -1203,23 +1256,29 @@ export function SuperAdminDashboard() {
     }));
   };
 
-  const fetchBackendData = async () => {
+  const fetchBackendData = async (overrideGatewayUrl?: string) => {
     setLoading(true);
-    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const headers = buildBackendHeaders();
+    if (overrideGatewayUrl !== undefined) {
+      if (overrideGatewayUrl) headers['x-backend-url'] = normalizeApiBaseInput(overrideGatewayUrl);
+      else delete headers['x-backend-url'];
+    }
+    const apiBase = overrideGatewayUrl ? normalizeApiBaseInput(overrideGatewayUrl) : getActiveApiBase();
 
     let companiesLoaded = false;
+    let lastBackendErr = '';
+    const isBrowserHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const canCallDirect = Boolean(apiBase && !(isBrowserHttps && /^http:\/\/localhost/i.test(apiBase)));
     const companyEndpoints = [
       '/api/super-admin/companies',
-      `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1'}/auth/super-admin/companies`
+      ...(canCallDirect ? [`${apiBase}/auth/super-admin/companies`] : []),
     ];
 
     for (const url of companyEndpoints) {
       try {
         const compRes = await fetch(url, { headers });
+        const data = await compRes.json().catch(() => null);
         if (compRes.ok) {
-          const data = await compRes.json();
           if (Array.isArray(data) && data.length > 0) {
             if (typeof window !== 'undefined') {
               try {
@@ -1258,15 +1317,19 @@ export function SuperAdminDashboard() {
             companiesLoaded = true;
             break;
           }
+        } else if (data?.error || data?.message) {
+          lastBackendErr = data.error || data.message;
         }
-      } catch {
-        // Try next endpoint
+      } catch (err: any) {
+        lastBackendErr = err?.message || 'Network error reaching backend';
       }
     }
 
     if (!companiesLoaded) {
       setBackendSyncStatus('OFFLINE');
-      setBackendSyncError('Cannot reach backend database — displayed validity/snapshot may be out of sync with live PostgreSQL.');
+      setBackendSyncError(
+        lastBackendErr || 'Cannot reach backend database — displayed validity/snapshot may be out of sync with live PostgreSQL.'
+      );
       setCompanies(prev => {
         const list = prev.length > 0 ? prev : MOCK_DEMO_COMPANIES;
         return list.map(c => {
@@ -1294,7 +1357,7 @@ export function SuperAdminDashboard() {
 
     const keyEndpoints = [
       '/api/super-admin/keys',
-      `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1'}/auth/super-admin/keys`
+      ...(canCallDirect ? [`${apiBase}/auth/super-admin/keys`] : []),
     ];
     for (const kUrl of keyEndpoints) {
       try {
@@ -1312,11 +1375,13 @@ export function SuperAdminDashboard() {
     }
 
     try {
-      const pendingRes = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1'}/auth/super-admin/companies/pending`, { headers });
-      if (pendingRes.ok) {
-        const pendingData = await pendingRes.json();
-        if (Array.isArray(pendingData)) {
-          setPendingCompanies(pendingData);
+      if (canCallDirect) {
+        const pendingRes = await fetch(`${apiBase}/auth/super-admin/companies/pending`, { headers });
+        if (pendingRes.ok) {
+          const pendingData = await pendingRes.json();
+          if (Array.isArray(pendingData)) {
+            setPendingCompanies(pendingData);
+          }
         }
       }
     } catch (err) {
@@ -1737,18 +1802,10 @@ export function SuperAdminDashboard() {
     setEditSaving(true);
     setEditErrorMsg('');
 
-    const cleanExpiry = editExpiryDate ? (editExpiryDate.includes('T') ? editExpiryDate.split('T')[0] : editExpiryDate) : '';
-    const targetExpiryMs = cleanExpiry ? new Date(`${cleanExpiry}T23:59:59.999Z`).getTime() : 0;
-    const isNowExpired = cleanExpiry ? targetExpiryMs < Date.now() : false;
-    const daysLeft = cleanExpiry
-      ? Math.max(0, Math.ceil((targetExpiryMs - Date.now()) / (1000 * 60 * 60 * 24)))
-      : 0;
-
     const payload = {
       name: editName,
       plan: editPlan,
       seatsAllocated: editSeats,
-      expiryDate: cleanExpiry || editExpiryDate,
       isActive: editIsActive,
       emailConfig: {
         enabled: editEmailEnabled,
@@ -1769,14 +1826,13 @@ export function SuperAdminDashboard() {
       },
     };
 
-    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+    const headers = buildBackendHeaders();
+    const apiBase = getActiveApiBase();
+    const isBrowserHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const canCallDirect = Boolean(apiBase && !(isBrowserHttps && /^http:\/\/localhost/i.test(apiBase)));
     const endpoints = [
-      `${apiBase}/auth/super-admin/companies/${editingCompany.id}`,
       `/api/super-admin/companies/${editingCompany.id}`,
+      ...(canCallDirect ? [`${apiBase}/auth/super-admin/companies/${editingCompany.id}`] : []),
     ];
 
     let saved = false;
@@ -1803,7 +1859,7 @@ export function SuperAdminDashboard() {
 
     if (!saved) {
       setEditSaving(false);
-      setEditErrorMsg(lastError || 'Could not save company plan/expiry to database. Check backend connection.');
+      setEditErrorMsg(lastError || 'Could not save company plan/features to database. Check backend connection.');
       return;
     }
 
@@ -1812,10 +1868,7 @@ export function SuperAdminDashboard() {
       name: editName,
       plan: editPlan,
       seatsAllocated: editSeats,
-      expiryDate: cleanExpiry || editExpiryDate,
       isActive: editIsActive,
-      isExpired: isNowExpired,
-      trialDaysLeft: daysLeft,
       emailConfig: {
         ...c.emailConfig,
         enabled: editEmailEnabled,
@@ -1918,22 +1971,16 @@ export function SuperAdminDashboard() {
     setEditPlan(newPlan);
     if (newPlan === 'FREE_TRIAL') {
       setEditSeats(6);
-      const expiry = new Date(Date.now() + editTrialDuration * 86400000).toISOString().split('T')[0];
-      setEditExpiryDate(expiry);
       setEditEmailEnabled(false);
       setEditWAEnabled(false);
       setEditAIEnabled(false);
     } else if (newPlan === 'GROW' || newPlan === 'GROWTH') {
       setEditSeats(6);
-      const expiry = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
-      setEditExpiryDate(expiry);
       setEditEmailEnabled(false);
       setEditWAEnabled(false);
       setEditAIEnabled(false);
     } else if (newPlan === 'BUSINESS' || newPlan === 'PRO') {
       setEditSeats(18);
-      const expiry = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
-      setEditExpiryDate(expiry);
       setEditEmailEnabled(true);
       setEditEmailLimit(5000);
       setEditWAEnabled(true);
@@ -1941,8 +1988,6 @@ export function SuperAdminDashboard() {
       setEditAIEnabled(true);
     } else if (newPlan === 'ENTERPRISE' || newPlan === 'PRO_MAX') {
       setEditSeats(60);
-      const expiry = new Date(Date.now() + 365 * 86400000).toISOString().split('T')[0];
-      setEditExpiryDate(expiry);
       setEditEmailEnabled(true);
       setEditEmailLimit(0);
       setEditWAEnabled(true);
@@ -1954,8 +1999,6 @@ export function SuperAdminDashboard() {
   const handleTrialDurationChange = (days: number) => {
     const clamped = Math.max(15, Math.min(40, days));
     setEditTrialDuration(clamped);
-    const expiry = new Date(Date.now() + clamped * 86400000).toISOString().split('T')[0];
-    setEditExpiryDate(expiry);
   };
 
   const getDaysRemaining = (dStr?: string, fallbackDays?: number): number => {
@@ -2188,12 +2231,9 @@ export function SuperAdminDashboard() {
     const isStillActive = targetTime > nowTime;
     const daysLeft = Math.max(0, Math.ceil((targetTime - nowTime) / (1000 * 60 * 60 * 24)));
 
-    // 1. Dispatch authoritative expiry update to Next.js API route (or NestJS backend directly as fallback)
-    const token = typeof window !== 'undefined' ? localStorage.getItem('superadmin_token') || localStorage.getItem('token') : null;
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+    // 1. Dispatch authoritative expiry update to Next.js API route (handles cloud failover + avoids CORS/Mixed-Content)
+    const headers = buildBackendHeaders();
+    const apiBase = getActiveApiBase();
     const payload = {
       expiryDate: cleanDate,
       validityDays: daysLeft,
@@ -2202,9 +2242,11 @@ export function SuperAdminDashboard() {
       reason: extendReason || undefined,
     };
 
+    const isBrowserHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const canCallDirect = Boolean(apiBase && !(isBrowserHttps && /^http:\/\/localhost/i.test(apiBase)));
     const endpoints = [
-      `${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`,
       `/api/super-admin/companies/${extendingCompany.id}/expiry`,
+      ...(canCallDirect ? [`${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`] : []),
     ];
 
     let backendResponseData: any = null;
@@ -2454,6 +2496,17 @@ export function SuperAdminDashboard() {
               <Mail size={14} /> Send PDF Mail / Download
             </button>
             <ThemeToggle />
+            <button
+              type="button"
+              onClick={() => {
+                setGatewayUrlDraft(customBackendUrl || getActiveApiBase());
+                setShowGatewayConfig(v => !v);
+              }}
+              className="px-3 py-2.5 text-xs font-bold rounded-xl bg-slate-900/80 hover:bg-slate-800 text-cyan-300 border border-cyan-500/40 flex items-center gap-1.5 transition-all cursor-pointer"
+              title="Configure live Render / Backend API URL"
+            >
+              <Globe size={14} /> Gateway
+            </button>
             <button
               onClick={handleManualRefresh}
               disabled={loading || employeesRefreshing}
@@ -3860,19 +3913,60 @@ export function SuperAdminDashboard() {
               </div>
             </div>
 
+            {showGatewayConfig && (
+              <div className="p-3.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="space-y-0.5">
+                  <span className="font-black text-foreground flex items-center gap-1.5">
+                    <Globe size={13} className="text-cyan-500" /> Live Backend API Gateway URL
+                  </span>
+                  <span className="text-[11px] text-muted-foreground block">
+                    Enter your deployed Render / NestJS backend URL (e.g. https://your-backend.onrender.com/api/v1)
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 flex-1 max-w-xl">
+                  <input
+                    type="text"
+                    value={gatewayUrlDraft}
+                    onChange={e => setGatewayUrlDraft(e.target.value)}
+                    placeholder="https://your-backend.onrender.com/api/v1"
+                    className="crm-input h-9 text-xs font-mono flex-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSaveGatewayUrl(gatewayUrlDraft)}
+                    className="px-3.5 h-9 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-extrabold text-xs cursor-pointer whitespace-nowrap"
+                  >
+                    Save &amp; Connect
+                  </button>
+                </div>
+              </div>
+            )}
+
             {backendSyncStatus === 'OFFLINE' && (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between gap-3 flex-wrap">
                 <span className="flex items-center gap-2 font-bold">
                   <AlertCircle size={14} className="shrink-0 text-rose-500" />
                   {backendSyncError || 'Backend server unreachable — displayed expiry & key dates are cached/demo defaults and NOT live PostgreSQL values.'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleManualRefresh}
-                  className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 font-extrabold text-[11px] border border-rose-500/30 cursor-pointer"
-                >
-                  Retry Connection
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGatewayUrlDraft(customBackendUrl || getActiveApiBase());
+                      setShowGatewayConfig(true);
+                    }}
+                    className="px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-600 dark:text-cyan-300 font-extrabold text-[11px] border border-cyan-500/30 cursor-pointer"
+                  >
+                    Set Backend URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleManualRefresh}
+                    className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 font-extrabold text-[11px] border border-rose-500/30 cursor-pointer"
+                  >
+                    Retry Connection
+                  </button>
+                </div>
               </div>
             )}
 
@@ -3948,16 +4042,8 @@ export function SuperAdminDashboard() {
                       </div>
                     </div>
 
-                    {/* Quick Modal Actions */}
+                    {/* Quick Modal Actions (Edit Plan only — expiry extension is strictly in Keys & Expired sections) */}
                     <div className="flex items-center gap-2 self-start lg:self-center flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenExtendModal(activeComp)}
-                        className="h-9 px-3.5 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap active:scale-95"
-                        title="Extend validity or change expiration date"
-                      >
-                        <Clock size={13} className="text-amber-500" /> Extend Plan
-                      </button>
                       <button
                         type="button"
                         onClick={() => handleOpenEditModal(activeComp)}
@@ -5060,36 +5146,17 @@ export function SuperAdminDashboard() {
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-muted-foreground font-bold block">Expiration Date (Custom)</label>
+                  <div className="p-3 rounded-xl bg-muted/50 border border-border space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-muted-foreground font-bold block">Plan Expiry Date (Read-Only)</label>
                       <span className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400 font-bold">
-                        {editExpiryDate ? `${calculateDaysFromToday(editExpiryDate)} days left` : ''}
+                        {editExpiryDate ? `${calculateDaysFromToday(editExpiryDate)} days left` : 'N/A'}
                       </span>
                     </div>
-                    <input type="date" className="crm-input w-full text-sm font-bold font-mono" value={editExpiryDate} onChange={e => setEditExpiryDate(e.target.value)} />
-                    <div className="flex items-center gap-1 mt-2 overflow-x-auto pb-0.5 text-[10px]">
-                      <span className="text-muted-foreground font-semibold text-[10px]">Presets:</span>
-                      {[
-                        { label: '+7d', days: 7 },
-                        { label: '+15d', days: 15 },
-                        { label: '+30d', days: 30 },
-                        { label: '+60d', days: 60 },
-                      ].map(preset => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => {
-                            const d = new Date();
-                            d.setDate(d.getDate() + preset.days);
-                            setEditExpiryDate(d.toISOString().split('T')[0]);
-                          }}
-                          className="px-2 py-0.5 rounded-lg bg-muted hover:bg-cyan-500/20 hover:text-cyan-600 dark:hover:text-cyan-300 border border-border text-foreground font-mono font-bold transition-all"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
+                    <p className="text-sm font-black font-mono text-foreground">{editExpiryDate || 'Not set'}</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      To extend validity, use <strong className="text-foreground">Extend</strong> in the Keys Directory or Expired tab.
+                    </p>
                   </div>
                   <div>
                     <label className="text-muted-foreground font-bold block mb-1">Workspace Operation Status</label>

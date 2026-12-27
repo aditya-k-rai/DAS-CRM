@@ -1,44 +1,50 @@
 import { NextResponse } from 'next/server';
-import { getStoredCompanies } from '@/lib/superAdminStore';
+import { formatBackendFetchError, getCandidateBackendUrls } from '@/lib/backendUrl';
 
 export async function GET(req: Request) {
-  const backendUrl = process.env.BACKEND_API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
+  const candidates = getCandidateBackendUrls(req);
+  const authHeader = req.headers.get('authorization');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authHeader) headers['Authorization'] = authHeader;
 
-  try {
-    const authHeader = req.headers.get('authorization');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authHeader) headers['Authorization'] = authHeader;
+  let lastErr: any = null;
+  let lastHttpMsg = '';
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+  for (const backendUrl of candidates) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
 
-    const res = await fetch(`${backendUrl}/auth/super-admin/keys`, {
-      headers,
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      return NextResponse.json(data, {
-        headers: { 'X-Data-Source': 'backend-db' },
+      const res = await fetch(`${backendUrl}/auth/super-admin/keys`, {
+        headers,
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
+
+      if (res.ok) {
+        const data = await res.json();
+        return NextResponse.json(data, {
+          headers: { 'X-Data-Source': 'backend-db', 'X-Backend-Url': backendUrl },
+        });
+      }
+      const errBody = await res.json().catch(() => ({}));
+      lastHttpMsg = errBody?.message || errBody?.error || `HTTP ${res.status}`;
+      if (res.status !== 404 && res.status < 500) {
+        return NextResponse.json(
+          { error: lastHttpMsg, code: 'BACKEND_ERROR' },
+          { status: res.status },
+        );
+      }
+    } catch (err: any) {
+      lastErr = err;
     }
-    const errBody = await res.json().catch(() => ({}));
-    return NextResponse.json(
-      {
-        error: errBody?.message || errBody?.error || `Backend returned HTTP ${res.status}`,
-        code: 'BACKEND_ERROR',
-      },
-      { status: res.status || 502 },
-    );
-  } catch (err: any) {
-    return NextResponse.json(
-      {
-        error: err?.message || 'Backend database unreachable. Cannot load live keys.',
-        code: 'BACKEND_UNREACHABLE',
-      },
-      { status: 503 },
-    );
   }
+
+  return NextResponse.json(
+    {
+      error: lastHttpMsg || formatBackendFetchError(lastErr, candidates),
+      code: 'BACKEND_UNREACHABLE',
+    },
+    { status: 503 },
+  );
 }
