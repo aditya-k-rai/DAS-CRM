@@ -150,13 +150,27 @@ class HRView(QFrame):
     def _on_hr_loaded(self, records: list, users: list):
         if records and hasattr(self, "attendance_table"):
             self.attendance_table.setRowCount(len(records))
+            present_cnt = 0
+            absent_cnt = 0
+            late_cnt = 0
+            ontime_cnt = 0
             for row, r in enumerate(records):
                 user_obj = r.get("user") if isinstance(r.get("user"), dict) else {}
                 emp = user_obj.get("name") or r.get("userName") or "Employee"
                 date_str = str(r.get("date") or r.get("checkInAt") or "")[:10] or "—"
                 cin = str(r.get("checkInAt") or r.get("punchIn") or "—")[11:19] or "—"
                 cout = str(r.get("checkOutAt") or r.get("punchOut") or "—")[11:19] or "—"
-                status = str(r.get("status") or "Present").title()
+                status_raw = str(r.get("status") or "Present")
+                status_up = status_raw.upper()
+                if "ABSENT" in status_up:
+                    absent_cnt += 1
+                elif "LATE" in status_up:
+                    late_cnt += 1
+                    present_cnt += 1
+                else:
+                    present_cnt += 1
+                    ontime_cnt += 1
+                status = status_raw.title()
                 for col, val in enumerate((emp, date_str, cin, cout, status)):
                     item = QTableWidgetItem(str(val))
                     item.setFont(QFont("Segoe UI", 10))
@@ -164,9 +178,52 @@ class HRView(QFrame):
                         item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
                         item.setForeground(QColor("#60A5FA"))
                     if col == 4:
-                        color = "#22C55E" if "PRESENT" in status.upper() else "#F59E0B"
+                        color = "#22C55E" if "PRESENT" in status_up else "#EF4444" if "ABSENT" in status_up else "#F59E0B"
                         item.setForeground(QColor(color))
                     self.attendance_table.setItem(row, col, item)
+            if users and absent_cnt == 0:
+                absent_cnt = max(len(users) - present_cnt, 0)
+            if hasattr(self, "_att_stat_cards"):
+                self._att_stat_cards["present"]._val_label.setText(str(present_cnt))
+                self._att_stat_cards["absent"]._val_label.setText(str(absent_cnt))
+                self._att_stat_cards["ontime"]._val_label.setText(str(ontime_cnt))
+                self._att_stat_cards["late"]._val_label.setText(str(late_cnt))
+
+        if users and hasattr(self, "_team_layout"):
+            while self._team_layout.count():
+                item = self._team_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+            for u in users:
+                name = u.get("name") or f"{u.get('firstName', '')} {u.get('lastName', '')}".strip() or "Member"
+                role_obj = u.get("role")
+                role = role_obj.get("name") if isinstance(role_obj, dict) else (role_obj or "Sales Rep")
+                email = u.get("email") or "—"
+                active_txt = "Active" if u.get("isActive", True) else "Inactive"
+                self._team_layout.addWidget(self._make_team_row(name, str(role), email, active_txt))
+
+    def _make_team_row(self, name: str, role: str, detail: str, status_txt: str) -> QFrame:
+        row = QFrame()
+        row.setStyleSheet("background: #1A2332; border-radius: 8px; padding: 12px;")
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(16, 10, 16, 10)
+        avatar = QLabel("👤")
+        avatar.setFont(QFont("Segoe UI Emoji", 20))
+        avatar.setFixedSize(40, 40)
+        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        avatar.setStyleSheet("""
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #3B82F6, stop:1 #6366F1);
+            border-radius: 20px;
+        """)
+        rl.addWidget(avatar)
+        rl.addWidget(QLabel(f"<span style='color:#E2E8F0;font-weight:bold'>{name}</span>"))
+        rl.addWidget(QLabel(f"<span style='color:#94A3B8'>{role}</span>"))
+        rl.addWidget(QLabel(f"<span style='color:#64748B;font-size:10px'>{detail}</span>"))
+        col_hex = "#22C55E" if status_txt in ("Active", "12.7L", "15.2L", "18.7L", "8.1L", "9.4L") or "L" in status_txt else "#F59E0B"
+        rl.addWidget(QLabel(f"<span style='color:{col_hex};font-weight:bold'>{status_txt}</span>"))
+        rl.addStretch()
+        return row
 
     def _build_attendance_tab(self) -> QWidget:
         widget = QWidget()
@@ -180,10 +237,14 @@ class HRView(QFrame):
             QFrame { background: #1A2332; border-radius: 12px; border: 1px solid #2A3A5C; padding: 16px; }
         """)
         sl = QHBoxLayout(summary)
-        sl.addWidget(self._stat_card("👥", "12", "Present Today"))
-        sl.addWidget(self._stat_card("❌", "3", "Absent"))
-        sl.addWidget(self._stat_card("⏰", "8", "On Time"))
-        sl.addWidget(self._stat_card("⚠️", "2", "Late Arrivals"))
+        self._att_stat_cards = {
+            "present": self._stat_card("👥", "12", "Present Today"),
+            "absent": self._stat_card("❌", "3", "Absent"),
+            "ontime": self._stat_card("⏰", "8", "On Time"),
+            "late": self._stat_card("⚠️", "2", "Late Arrivals"),
+        }
+        for card in self._att_stat_cards.values():
+            sl.addWidget(card)
         layout.addWidget(summary)
 
         # Attendance table
@@ -252,6 +313,11 @@ class HRView(QFrame):
         info.setStyleSheet("color: #E2E8F0;")
         layout.addWidget(info)
 
+        team_container = QWidget()
+        self._team_layout = QVBoxLayout(team_container)
+        self._team_layout.setContentsMargins(0, 0, 0, 0)
+        self._team_layout.setSpacing(10)
+
         members = [
             ("Rajesh Kumar", "Sales Rep", "342 leads", "12.7L"),
             ("Priya Sharma", "Sales Rep", "298 leads", "15.2L"),
@@ -261,25 +327,8 @@ class HRView(QFrame):
             ("Neha Kapoor", "Sales Rep", "180 leads", "9.4L"),
         ]
         for name, role, leads, revenue in members:
-            row = QFrame()
-            row.setStyleSheet("background: #1A2332; border-radius: 8px; padding: 12px;")
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(16, 10, 16, 10)
-            avatar = QLabel("👤")
-            avatar.setFont(QFont("Segoe UI Emoji", 20))
-            avatar.setFixedSize(40, 40)
-            avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            avatar.setStyleSheet("""
-                background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #3B82F6, stop:1 #6366F1);
-                border-radius: 20px;
-            """)
-            rl.addWidget(avatar)
-            rl.addWidget(QLabel(f"<span style='color:#E2E8F0;font-weight:bold'>{name}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#94A3B8'>{role}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#64748B;font-size:10px'>{leads}</span>"))
-            rl.addWidget(QLabel(f"<span style='color:#22C55E;font-weight:bold'>{revenue}</span>"))
-            rl.addStretch()
-            layout.addWidget(row)
+            self._team_layout.addWidget(self._make_team_row(name, role, leads, revenue))
+        layout.addWidget(team_container)
         layout.addStretch()
         return widget
 
@@ -344,6 +393,7 @@ class HRView(QFrame):
         val.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
         val.setAlignment(Qt.AlignmentFlag.AlignCenter)
         val.setStyleSheet("color: #F1F5F9; background: transparent;")
+        frame._val_label = val
         layout.addWidget(val)
         lbl = QLabel(label)
         lbl.setFont(QFont("Segoe UI", 9))

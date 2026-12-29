@@ -2,14 +2,15 @@
 views_quotations.py — DAS CRM Quotations View
 Quotation management with full create/edit/details workflow.
 """
-from PyQt6.QtCore import Qt, pyqtSignal, QObject
-import threading
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QMarginsF
+from PyQt6.QtGui import QFont, QColor, QPdfWriter, QTextDocument, QPageLayout, QPageSize
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
                               QTableWidgetItem, QHeaderView, QAbstractItemView,
                               QLineEdit, QComboBox, QMessageBox, QDialog,
-                              QDialogButtonBox, QTabWidget, QTextEdit)
+                              QDialogButtonBox, QTabWidget, QTextEdit, QFileDialog)
+import threading
+import urllib.parse
 import webbrowser
 
 
@@ -267,15 +268,84 @@ class QuotationsView(QFrame):
 
     def _toolbar_action(self, action: str):
         if action == "import":
-            QMessageBox.information(self, "Import", "Import quotations from Excel or CSV coming soon.")
+            path, _ = QFileDialog.getOpenFileName(self, "Import Quotations CSV", "", "CSV Files (*.csv)")
+            if path:
+                import csv
+                try:
+                    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                        added = 0
+                        for row in csv.DictReader(f):
+                            norm = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k}
+                            self.quotations.insert(0, {
+                                "id": norm.get("quote #") or norm.get("id") or f"QT-{len(self.quotations)+1}",
+                                "party": norm.get("party") or norm.get("client") or "Client",
+                                "subject": norm.get("subject") or "Quotation",
+                                "date": norm.get("date") or "—",
+                                "valid": norm.get("valid until") or norm.get("valid") or "—",
+                                "amount": norm.get("amount") or "₹0",
+                                "status": norm.get("status") or "Draft",
+                            })
+                            added += 1
+                    self._populate_table()
+                    QMessageBox.information(self, "Import Complete", f"Imported {added} quotation(s).")
+                except Exception as exc:
+                    QMessageBox.warning(self, "Import Error", f"Could not parse CSV: {exc}")
         elif action == "export":
-            QMessageBox.information(self, "Export", "Export quotations to PDF coming soon.")
+            row = self.table.currentRow()
+            if row >= 0:
+                self._export_quote_pdf(self.quotations[row])
+            else:
+                path, _ = QFileDialog.getSaveFileName(self, "Export Quotations CSV", "quotations.csv", "CSV Files (*.csv)")
+                if path:
+                    import csv
+                    with open(path, "w", newline="", encoding="utf-8") as f:
+                        w = csv.writer(f)
+                        w.writerow(["Quote #", "Party", "Subject", "Date", "Valid Until", "Amount", "Status"])
+                        for q in self.quotations:
+                            w.writerow([q["id"], q["party"], q["subject"], q["date"], q["valid"], q["amount"], q["status"]])
+                    QMessageBox.information(self, "Exported", f"Exported {len(self.quotations)} quotations to:\n{path}")
 
     def _create_quotation(self):
         from .views_create_quotation import CreateQuotationDialog
         dlg = CreateQuotationDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            QMessageBox.information(self, "Success", "Quotation created!")
+            qdata = dlg.get_quotation_data()
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                self.api_client.create_quotation_sync({
+                    "quotationNumber": qdata["id"],
+                    "clientName": qdata["party"],
+                    "subject": qdata["subject"],
+                    "totalAmount": qdata.get("numericTotal", 0),
+                    "status": "DRAFT",
+                    "notes": qdata.get("notes", ""),
+                })
+            self.quotations.insert(0, qdata)
+            self._populate_table()
+
+    def _export_quote_pdf(self, q: dict):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Quotation PDF", f"{q.get('id', 'quotation')}.pdf", "PDF Files (*.pdf)")
+        if not path:
+            return
+        items = q.get("line_items") or []
+        rows_html = "".join(
+            f"<tr><td>{i.get('product', '')}</td><td>{i.get('description', '')}</td><td>{i.get('qty', '1')}</td><td>{i.get('rate', '')}</td><td>{i.get('amount', '')}</td></tr>"
+            for i in items
+        ) or f"<tr><td>{q.get('subject', 'Quotation')}</td><td>—</td><td>1</td><td>{q.get('amount', '')}</td><td>{q.get('amount', '')}</td></tr>"
+        html = (
+            f"<h2>DAS CRM — Quotation {q.get('id', '')}</h2>"
+            f"<p><b>Party:</b> {q.get('party', '')} &nbsp;|&nbsp; <b>Status:</b> {q.get('status', '')}</p>"
+            f"<p><b>Subject:</b> {q.get('subject', '')}</p>"
+            f"<p><b>Date:</b> {q.get('date', '')} &nbsp;|&nbsp; <b>Valid Until:</b> {q.get('valid', '')}</p>"
+            f"<table border='1' cellspacing='0' cellpadding='6' width='100%'>"
+            f"<tr><th>Product</th><th>Description</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>{rows_html}</table>"
+            f"<h3>Total Amount: {q.get('amount', '')}</h3>"
+        )
+        writer = QPdfWriter(path)
+        writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait, QMarginsF(14, 14, 14, 14)))
+        doc = QTextDocument()
+        doc.setHtml(html)
+        doc.print(writer)
+        QMessageBox.information(self, "PDF Saved", f"Quotation PDF exported to:\n{path}")
 
     def _show_details(self, row, col):
         q = self.quotations[row]
@@ -304,16 +374,34 @@ class QuotationsView(QFrame):
             self._show_details(row, 0)
 
     def _edit_selected(self):
-        QMessageBox.information(self, "Edit", "Edit quotation coming soon.")
+        row = self.table.currentRow()
+        if not (0 <= row < len(self.quotations)):
+            return
+        from .views_create_quotation import CreateQuotationDialog
+        dlg = CreateQuotationDialog(self, quotation_data=self.quotations[row])
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.quotations[row] = dlg.get_quotation_data()
+            self._populate_table()
 
     def _generate_pdf(self):
-        QMessageBox.information(self, "PDF", "PDF generation coming soon.")
+        row = self.table.currentRow()
+        if 0 <= row < len(self.quotations):
+            self._export_quote_pdf(self.quotations[row])
 
     def _email_quote(self):
-        QMessageBox.information(self, "Email", "Email quotation coming soon.")
+        row = self.table.currentRow()
+        if 0 <= row < len(self.quotations):
+            q = self.quotations[row]
+            subj = urllib.parse.quote(f"Quotation {q['id']} — {q['subject']}")
+            body = urllib.parse.quote(f"Hello {q['party']},\n\nPlease find your quotation {q['id']} for {q['subject']}.\nTotal Amount: {q['amount']}\nValid Until: {q['valid']}")
+            webbrowser.open(f"mailto:?subject={subj}&body={body}")
 
     def _whatsapp_quote(self):
-        QMessageBox.information(self, "WhatsApp", "WhatsApp sharing coming soon.")
+        row = self.table.currentRow()
+        if 0 <= row < len(self.quotations):
+            q = self.quotations[row]
+            msg = urllib.parse.quote(f"Hello {q['party']}, here is your quotation {q['id']} ({q['subject']}) totaling {q['amount']}, valid until {q['valid']}.")
+            webbrowser.open(f"https://wa.me/?text={msg}")
 
     def _duplicate(self):
         row = self.table.currentRow()
@@ -394,12 +482,22 @@ class _QuotationDetailsDialog(QDialog):
         items_table.setFont(QFont("Segoe UI", 9))
         items_table.setStyleSheet("background: transparent; color: #E2E8F0; border: none;")
         items_table.setShowGrid(False)
-        items_table.setRowCount(2)
-        sample = [
-            ("CRM Enterprise License", "Annual subscription", "1", "₹1,50,000", "₹1,50,000"),
-            ("Call Automation Bot", "Monthly standard", "1", "₹75,000", "₹71,250"),
-        ]
-        for row, data in enumerate(sample):
+        raw_items = self.quotation.get("line_items") or []
+        if raw_items:
+            rows = [
+                (
+                    str(it.get("product") or it.get("name") or "Item"),
+                    str(it.get("description") or "—"),
+                    str(it.get("qty") or "1"),
+                    str(it.get("rate") or "—"),
+                    str(it.get("amount") or "—"),
+                )
+                for it in raw_items
+            ]
+        else:
+            rows = [(str(subject), "Quotation item", "1", str(amount), str(amount))]
+        items_table.setRowCount(len(rows))
+        for row, data in enumerate(rows):
             for col, val in enumerate(data):
                 items_table.setItem(row, col, QTableWidgetItem(val))
         il.addWidget(items_table)
@@ -408,7 +506,11 @@ class _QuotationDetailsDialog(QDialog):
         # Actions
         actions = QHBoxLayout()
         actions.addStretch()
-        for label, icon in [("Email", "📧"), ("WhatsApp", "📱"), ("PDF", "📄")]:
+        for label, icon, action_cb in [
+            ("Email", "📧", lambda: webbrowser.open(f"mailto:?subject={urllib.parse.quote(str(qid))}")),
+            ("WhatsApp", "📱", lambda: webbrowser.open(f"https://wa.me/?text={urllib.parse.quote(f'Quotation {qid}: {subject} ({amount})')}")),
+            ("PDF", "📄", lambda: self.parent()._export_quote_pdf(self.quotation) if hasattr(self.parent(), "_export_quote_pdf") else None),
+        ]:
             btn = QPushButton(f"{icon}  {label}")
             btn.setFont(QFont("Segoe UI", 10))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -416,6 +518,7 @@ class _QuotationDetailsDialog(QDialog):
                 QPushButton { background: #2A3A5C; color: #E2E8F0; border: none; border-radius: 6px; padding: 8px 16px; }
                 QPushButton:hover { background: #3A4A6C; }
             """)
+            btn.clicked.connect(action_cb)
             actions.addWidget(btn)
         layout.addLayout(actions)
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QCheckBox, QFrame, QWidget, QScrollArea,
-    QComboBox, QMessageBox
+    QComboBox, QMessageBox, QInputDialog
 )
 from PyQt6.QtCore import Qt, QTimer, QRectF, pyqtSignal, QObject
 from PyQt6.QtGui import (
@@ -732,6 +732,23 @@ class LoginWindow(QDialog):
         ver_badge.setStyleSheet("color: #818CF8; background: rgba(99, 102, 241, 0.15); border: 1px solid rgba(99, 102, 241, 0.3); border-radius: 6px; padding: 2px 6px;")
         lay.addWidget(ver_badge)
 
+        self._btn_server = QPushButton("🌐 Server")
+        self._btn_server.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self._btn_server.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_server.setToolTip(f"Active Backend: {auth_api_mod.BACKEND_BASE}")
+        self._btn_server.setStyleSheet("""
+            QPushButton {
+                background: rgba(56, 189, 248, 0.12);
+                color: #38BDF8;
+                border: 1px solid rgba(56, 189, 248, 0.3);
+                border-radius: 6px;
+                padding: 3px 10px;
+            }
+            QPushButton:hover { background: rgba(56, 189, 248, 0.25); color: #FFFFFF; }
+        """)
+        self._btn_server.clicked.connect(self._open_server_dialog)
+        lay.addWidget(self._btn_server)
+
         lay.addStretch()
 
         # Windows 11 Native-Style Window Control Buttons
@@ -1418,11 +1435,29 @@ class LoginWindow(QDialog):
             "role_key": role_from_server,
             "email": user.get("email", self._email),
             "access_token": result.get("accessToken", ""),
-            "tenant_url": auth_api_mod.BACKEND_BASE,
+            "tenant_url": result.get("backendUrl") or auth_api_mod.BACKEND_BASE,
             "company_id": result.get("organizationId", user.get("organizationId", "")),
             "company_name": result.get("companyName", ""),
+            "subscriptionSummary": result.get("subscriptionSummary") or {},
+            "hasAssignedRole": result.get("hasAssignedRole", True),
+            "roleNotAssigned": result.get("roleNotAssigned", False),
         }
         self.accept()
+
+    def _open_server_dialog(self):
+        current = auth_api_mod.BACKEND_BASE
+        url, ok = QInputDialog.getText(
+            self,
+            "Backend Server Gateway",
+            "Enter DAS CRM Backend API URL (local http://localhost:3001/api/v1 or cloud Render URL):",
+            text=current,
+        )
+        if ok and url.strip():
+            updated = auth_api_mod.set_backend_base(url.strip(), persist=True)
+            self._btn_server.setToolTip(f"Active Backend: {updated}")
+            self._error_msg = None
+            self._load_companies_async()
+            QMessageBox.information(self, "Server Updated", f"Backend switched to:\n{updated}\n\nReloading companies...")
 
     def _do_google_login(self):
         self._error_msg = "Google Sign-In is not available in the desktop app. Please use email + password login."

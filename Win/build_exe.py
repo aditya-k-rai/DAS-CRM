@@ -22,16 +22,23 @@ HIDDEN_IMPORTS = [
     'core.auth_api',
     'core.sync_engine',
     'core.permissions',
+    'core.display_pacing',
+    'models.crm_models',
 
     # UI — sidebar + login
     'ui.sidebar',
     'ui.login_window',
 
-    # UI — views (all in ui/ directory)
+    # UI — views (both ui/views_*.py and ui/views/*.py package)
     'ui.views',
+    'ui.views.__init__',
+    'ui.views.tasks_view',
+    'ui.views.manager_dashboard_view',
+    'ui.views.team_leader_dashboard_view',
     'ui.views_dashboard',
     'ui.views_leads',
     'ui.views_deals',
+    'ui.views_goals',
     'ui.views_quotations',
     'ui.views_products',
     'ui.views_contacts',
@@ -53,10 +60,12 @@ HIDDEN_IMPORTS = [
     'PyQt6.QtGui',
     'PyQt6.QtWidgets',
     'PyQt6.QtCharts',
+    'PyQt6.QtPrintSupport',
 
     # Third-party
     'httpx',
     'pydantic',
+    'dotenv',
 ]
 
 
@@ -89,10 +98,13 @@ def build_exe(debug=False) -> bool:
         f'--name={exe_name}',
     ]
 
-    # Package resources directory (icons, assets)
+    # Package resources directory (icons, assets) and .env defaults
     res_path = PROJECT_ROOT / 'resources'
     if res_path.exists():
         args.append(f'--add-data={res_path};resources')
+    env_file = PROJECT_ROOT / '.env'
+    if env_file.exists():
+        args.append(f'--add-data={env_file};.')
 
     # Collect heavy packages
     for pkg in ['PyQt6', 'httpx', 'pydantic']:

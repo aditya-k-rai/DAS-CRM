@@ -3,12 +3,12 @@ views_goals.py — DAS CRM Goals & Target Management View
 Real-time Quota Pacing, Team Leaderboard, Daily Call/WA Targets, and Activity Drilldown.
 Full 1:1 Parity with Web EmployeeRoleDashboard and Mobile SalesGoalsScreen.
 """
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QDate, QObject
-from PyQt6.QtGui import QFont, QColor, QBrush
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QDate, QObject, QMarginsF
+from PyQt6.QtGui import QFont, QColor, QBrush, QPdfWriter, QTextDocument, QPageLayout, QPageSize
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton,
     QScrollArea, QTableWidget, QTableWidgetItem, QAbstractItemView,
-    QDialog, QComboBox, QLineEdit, QProgressBar, QMessageBox, QGridLayout
+    QDialog, QComboBox, QLineEdit, QProgressBar, QMessageBox, QGridLayout, QFileDialog
 )
 from datetime import datetime
 import threading
@@ -436,6 +436,19 @@ class GoalsTargetsView(QFrame):
         btn_cfg.clicked.connect(self._open_config_dialog)
         hl.addWidget(btn_cfg)
 
+        # Audit PDF button
+        btn_pdf = QPushButton("📄 Audit PDF")
+        btn_pdf.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_pdf.setStyleSheet("""
+            QPushButton {
+                background: #10B98122; color: #34D399; border: 1px solid #10B98155;
+                border-radius: 6px; padding: 6px 12px; font-size: 10px; font-weight: bold;
+            }
+            QPushButton:hover { background: #10B98144; }
+        """)
+        btn_pdf.clicked.connect(self._export_audit_pdf)
+        hl.addWidget(btn_pdf)
+
         # Refresh button
         btn_ref = QPushButton("🔄 Refresh")
         btn_ref.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -810,9 +823,31 @@ class GoalsTargetsView(QFrame):
             }
 
         if rep_map:
+            def _resolve_rep(rec_obj):
+                cand_id = str(
+                    rec_obj.get("assignedToId")
+                    or rec_obj.get("ownerId")
+                    or rec_obj.get("createdById")
+                    or rec_obj.get("userId")
+                    or ((rec_obj.get("assignedTo") or {}).get("id") if isinstance(rec_obj.get("assignedTo"), dict) else "")
+                    or ""
+                )
+                if cand_id and cand_id in rep_map:
+                    return rep_map[cand_id]
+                cand_name = str(
+                    rec_obj.get("assignedToName")
+                    or rec_obj.get("assignedRep")
+                    or ((rec_obj.get("assignedTo") or {}).get("name") if isinstance(rec_obj.get("assignedTo"), dict) else "")
+                    or ""
+                ).strip().lower()
+                if cand_name:
+                    for r in rep_map.values():
+                        if r["name"].lower() == cand_name:
+                            return r
+                return next(iter(rep_map.values()))
+
             for l in leads:
-                rep_id = str(l.get("assignedToId") or l.get("assignedTo", {}).get("id") if isinstance(l.get("assignedTo"), dict) else "")
-                rec = rep_map.get(rep_id) or next(iter(rep_map.values()))
+                rec = _resolve_rep(l)
                 st = str(l.get("status") or "").upper()
                 if st in ("WON", "CLOSED_WON", "DEAL_WON"):
                     rec["dealsWon"] += 1
@@ -826,14 +861,12 @@ class GoalsTargetsView(QFrame):
                         amt = int(float(str(val).replace("₹", "").replace(",", "") or 0))
                     except ValueError:
                         amt = 0
-                    rec = next(iter(rep_map.values()))
-                    rec["revenue"] += amt
+                    _resolve_rep(d)["revenue"] += amt
             for q in quotes:
-                rec = next(iter(rep_map.values()))
-                rec["quotesSent"] += 1
+                _resolve_rep(q)["quotesSent"] += 1
             for t in tasks:
                 ch = str(t.get("channel") or "").upper()
-                rec = next(iter(rep_map.values()))
+                rec = _resolve_rep(t)
                 if "WHATSAPP" in ch:
                     rec["waDone"] += 1
                 elif "MEETING" in ch:
@@ -844,6 +877,30 @@ class GoalsTargetsView(QFrame):
             self.reps_data[0]["dealsWon"] = max(self.reps_data[0]["dealsWon"], len(won_leads))
 
         self._update_table()
+
+    def _export_audit_pdf(self):
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        path, _ = QFileDialog.getSaveFileName(self, "Export Sales Audit PDF", f"Sales_Audit_{today_str}.pdf", "PDF Files (*.pdf)")
+        if not path:
+            return
+        rows_html = "".join(
+            f"<tr><td>{r['name']}</td><td>{r['role']}</td><td>{r['callsDone']}/{r['callsTarget']}</td>"
+            f"<td>{r['waDone']}/{r['waTarget']}</td><td>{r['quotesSent']}</td><td>{r['dealsWon']}</td><td>₹{r['revenue']:,}</td></tr>"
+            for r in self.reps_data
+        )
+        html = (
+            f"<h2>DAS CRM — Daily Call, WhatsApp & Follow-up Audit</h2>"
+            f"<p><b>Report Date:</b> {today_str} &nbsp;|&nbsp; <b>Total Reps:</b> {len(self.reps_data)}</p>"
+            f"<table border='1' cellspacing='0' cellpadding='6' width='100%'>"
+            f"<tr><th>Sales Rep</th><th>Role</th><th>Calls</th><th>WhatsApp</th><th>Quotes</th><th>Deals Won</th><th>Revenue</th></tr>"
+            f"{rows_html}</table>"
+        )
+        writer = QPdfWriter(path)
+        writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait, QMarginsF(14, 14, 14, 14)))
+        doc = QTextDocument()
+        doc.setHtml(html)
+        doc.print(writer)
+        QMessageBox.information(self, "Audit PDF Saved", f"Exported sales audit PDF to:\n{path}")
 
 
 GoalsView = GoalsTargetsView

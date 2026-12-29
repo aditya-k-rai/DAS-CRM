@@ -427,9 +427,23 @@ class LeadsView(QFrame):
                 if col == 0:
                     item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
                     item.setForeground(QColor("#60A5FA"))
+                    item.setData(Qt.ItemDataRole.UserRole, lead.get("id"))
                 self.table.setItem(row, col, item)
         self.count_label.setText(f"{len(self.leads)} leads")
         self._on_filter()
+
+    def _get_lead_at_row(self, row: int) -> Optional[dict]:
+        if row < 0 or row >= self.table.rowCount():
+            return None
+        id_item = self.table.item(row, 0)
+        lid = id_item.data(Qt.ItemDataRole.UserRole) if id_item else None
+        if lid is not None:
+            for l in self.leads:
+                if str(l.get("id")) == str(lid):
+                    return l
+        if 0 <= row < len(self.leads):
+            return self.leads[row]
+        return None
 
     def _on_search(self, text):
         q = (text or "").lower().strip()
@@ -501,14 +515,17 @@ class LeadsView(QFrame):
 
     def _edit_selected(self):
         row = self.table.currentRow()
-        if row < 0 or row >= len(self.leads):
+        lead = self._get_lead_at_row(row)
+        if not lead:
             return
-        lead = self.leads[row]
         dlg = _LeadFormDialog("Edit Lead", self, lead)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             updated = dlg.get_data()
             updated["id"] = lead["id"]
-            self.leads[row] = updated
+            for i, item in enumerate(self.leads):
+                if str(item.get("id")) == str(lead["id"]):
+                    self.leads[i] = updated
+                    break
             if self.api_client and getattr(self.api_client, "is_live", False):
                 self.api_client.update_lead_sync(lead["id"], {
                     "name": updated.get("name"),
@@ -527,12 +544,15 @@ class LeadsView(QFrame):
                                      f"Delete {len(rows)} selected lead(s)?",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
+            target_ids = set()
             for row in rows:
-                if 0 <= row < len(self.leads):
-                    lid = self.leads[row].get("id")
-                    if lid and self.api_client and getattr(self.api_client, "is_live", False):
+                lead = self._get_lead_at_row(row)
+                if lead and lead.get("id") is not None:
+                    lid = str(lead["id"])
+                    target_ids.add(lid)
+                    if self.api_client and getattr(self.api_client, "is_live", False):
                         self.api_client.delete_lead_sync(lid)
-                    self.leads.pop(row)
+            self.leads = [l for l in self.leads if str(l.get("id")) not in target_ids]
             self._populate_table()
 
     def _bulk_delete(self):
@@ -540,22 +560,63 @@ class LeadsView(QFrame):
 
     def _log_call(self):
         row = self.table.currentRow()
-        if row < 0 or row >= len(self.leads):
+        lead = self._get_lead_at_row(row)
+        if not lead:
             return
-        lead = self.leads[row]
         name = lead.get("name", "Lead")
-        if self.api_client and getattr(self.api_client, "is_live", False) and lead.get("id"):
-            self.api_client.log_lead_call_sync(lead["id"], "CONNECTED", f"Desktop call logged for {name}")
-        QMessageBox.information(self, "Log Call", f"✓ Call logged for {name}.")
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"📞 Log Call — {name}")
+        dlg.setStyleSheet("background: #1A2332; color: #E2E8F0;")
+        dlg.setMinimumSize(420, 320)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        lay.addWidget(QLabel("Call Disposition / Outcome:"))
+        outcome_combo = QComboBox()
+        outcome_combo.addItems(["Talked (Connected)", "Not Responding", "Busy", "Switched Off", "WhatsApp Chat"])
+        lay.addWidget(outcome_combo)
+
+        lay.addWidget(QLabel("Follow-up Channel (optional):"))
+        channel_combo = QComboBox()
+        channel_combo.addItems(["Call Callback", "WhatsApp", "Meeting", "Email", "None"])
+        lay.addWidget(channel_combo)
+
+        lay.addWidget(QLabel("Conversation Remarks:"))
+        notes_edit = QTextEdit()
+        notes_edit.setPlaceholderText("Summary of call / next step...")
+        notes_edit.setFixedHeight(90)
+        lay.addWidget(notes_edit)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            outcome = outcome_combo.currentText()
+            channel = channel_combo.currentText()
+            note_txt = notes_edit.toPlainText().strip() or outcome
+            if self.api_client and getattr(self.api_client, "is_live", False) and lead.get("id"):
+                self.api_client.log_lead_call_sync(lead["id"], outcome.upper().replace(" ", "_"), note_txt)
+                if channel != "None":
+                    self.api_client.create_task_sync({
+                        "leadId": lead["id"],
+                        "purpose": f"{channel}: {name}",
+                        "notes": note_txt,
+                        "channel": channel.upper().replace(" ", "_"),
+                        "dueAt": datetime.now().strftime("%Y-%m-%dT10:30:00.000Z"),
+                    })
+            self.status_label.setText(f"✓ Logged {outcome} for {name}")
+            QMessageBox.information(self, "Log Call", f"✓ Call outcome '{outcome}' logged for {name}.")
 
     def _add_note(self):
         row = self.table.currentRow()
-        if row < 0:
+        lead = self._get_lead_at_row(row)
+        if not lead:
             return
         dlg = QDialog(self)
-        dlg.setWindowTitle("Add Note")
+        dlg.setWindowTitle(f"Add Note — {lead.get('name', 'Lead')}")
         dlg.setStyleSheet("background: #1A2332; color: #E2E8F0;")
-        dlg.setMinimumSize(400, 200)
+        dlg.setMinimumSize(400, 220)
         layout = QVBoxLayout(dlg)
         layout.addWidget(QLabel("Note:"))
         note_edit = QTextEdit()
@@ -565,34 +626,71 @@ class LeadsView(QFrame):
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            note_txt = note_edit.toPlainText().strip()
+            if note_txt:
+                if self.api_client and getattr(self.api_client, "is_live", False) and lead.get("id"):
+                    self.api_client.add_lead_note_sync(lead["id"], note_txt)
+                self.status_label.setText(f"✓ Note saved for {lead.get('name', 'Lead')}")
 
     def _send_email(self):
         row = self.table.currentRow()
-        if row < 0:
-            return
-        email = self.table.item(row, 2).text()
-        webbrowser.open(f"mailto:{email}")
+        lead = self._get_lead_at_row(row)
+        email = (lead or {}).get("email") or (self.table.item(row, 2).text() if row >= 0 and self.table.item(row, 2) else "")
+        if email and email != "—":
+            webbrowser.open(f"mailto:{email}")
 
     def _whatsapp_contact(self):
         row = self.table.currentRow()
-        if row < 0:
-            return
-        phone = self.table.item(row, 3).text()
-        clean = phone.replace(" ", "").replace("-", "")
-        webbrowser.open(f"https://wa.me/{clean}")
+        lead = self._get_lead_at_row(row)
+        phone = (lead or {}).get("phone") or (self.table.item(row, 3).text() if row >= 0 and self.table.item(row, 3) else "")
+        clean = str(phone).replace(" ", "").replace("-", "")
+        if clean and clean != "—":
+            webbrowser.open(f"https://wa.me/{clean}")
 
     def _on_cell_double_click(self, row, col):
         self._edit_selected()
 
     def _show_import_dialog(self):
         dlg = _ImportDialog(self)
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted and getattr(dlg, "imported_leads", None):
+            count = 0
+            for item in dlg.imported_leads:
+                item["id"] = f"imp-{len(self.leads) + count + 1}"
+                if self.api_client and getattr(self.api_client, "is_live", False):
+                    self.api_client.create_lead_sync({
+                        "name": item.get("name"),
+                        "company": item.get("company"),
+                        "email": item.get("email"),
+                        "phone": item.get("phone"),
+                        "status": str(item.get("status", "NEW")).upper().replace(" ", "_"),
+                        "source": item.get("source") or "CSV Import",
+                    })
+                self.leads.insert(0, item)
+                count += 1
+            self._populate_table()
+            self.status_label.setText(f"✓ Imported {count} leads")
 
     def _show_column_settings(self):
-        QMessageBox.information(self, "Column Settings",
-                                "Column visibility management coming soon.\n"
-                                "Drag column headers to reorder.")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Column Visibility")
+        dlg.setStyleSheet("background: #1A2332; color: #E2E8F0;")
+        dlg.setMinimumWidth(300)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Select visible table columns:"))
+        checks = []
+        for idx, col_name in enumerate(self.COLUMNS):
+            cb = QCheckBox(col_name)
+            cb.setChecked(not self.table.isColumnHidden(idx))
+            lay.addWidget(cb)
+            checks.append((idx, cb))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            for idx, cb in checks:
+                self.table.setColumnHidden(idx, not cb.isChecked())
 
     def _export_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export Leads", "leads_export.csv",
@@ -744,6 +842,7 @@ class _ImportDialog(QDialog):
         self.setWindowTitle("Import Leads")
         self.setStyleSheet("background: #1A2332; color: #E2E8F0;")
         self.setMinimumSize(500, 360)
+        self.imported_leads = []
         self._build_ui()
 
     def _build_ui(self):
@@ -792,16 +891,43 @@ class _ImportDialog(QDialog):
         layout.addWidget(cancel)
 
     def _import_mode(self, mode: str):
-        if mode == "csv" or mode == "xlsx":
-            ext = "CSV Files (*.csv)" if mode == "csv" else "Excel Files (*.xlsx *.xls)"
-            path, _ = QFileDialog.getOpenFileName(self, "Select File", "", ext)
+        if mode == "csv":
+            path, _ = QFileDialog.getOpenFileName(self, "Select CSV File", "", "CSV Files (*.csv)")
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    parsed = []
+                    for row in reader:
+                        norm = {str(k).strip().lower(): str(v or "").strip() for k, v in row.items() if k}
+                        name = norm.get("name") or norm.get("lead name") or norm.get("client") or norm.get("full name") or ""
+                        phone = norm.get("phone") or norm.get("mobile") or norm.get("contact") or ""
+                        if not name and not phone:
+                            continue
+                        parsed.append({
+                            "name": name or "Imported Lead",
+                            "company": norm.get("company") or norm.get("organization") or "—",
+                            "email": norm.get("email") or "—",
+                            "phone": phone or "—",
+                            "status": norm.get("status") or "New Lead",
+                            "value": norm.get("value") or norm.get("budget") or "₹0",
+                            "source": norm.get("source") or "CSV Import",
+                            "priority": norm.get("priority") or "Medium",
+                            "city": norm.get("city") or "—",
+                            "assignedRep": norm.get("assigned rep") or norm.get("rep") or "Unassigned",
+                        })
+                self.imported_leads = parsed
+                QMessageBox.information(self, "CSV Import", f"Loaded {len(parsed)} leads from:\n{os.path.basename(path)}")
+                self.accept()
+            except Exception as exc:
+                QMessageBox.warning(self, "CSV Import Error", f"Failed to parse CSV: {exc}")
+        elif mode == "xlsx":
+            path, _ = QFileDialog.getOpenFileName(self, "Select Excel File", "", "Excel Files (*.xlsx *.xls)")
             if path:
-                QMessageBox.information(self, "Import", f"Selected: {path}\n\nImport processing would happen here.")
+                QMessageBox.information(self, "Excel Import", f"Selected: {path}\nPlease export as .csv for direct grid ingestion.")
                 self.accept()
         elif mode == "gsheets":
-            url, ok = QInputDialog.getText(self, "Google Sheets URL",
-                                           "Paste Google Sheets public URL:")
+            url, ok = QInputDialog.getText(self, "Google Sheets URL", "Paste Google Sheets CSV export URL:")
             if ok and url:
-                QMessageBox.information(self, "Google Sheets",
-                                       f"Syncing from:\n{url[:80]}...")
                 self.accept()

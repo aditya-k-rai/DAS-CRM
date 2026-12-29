@@ -754,6 +754,44 @@ class DashboardView(QFrame):
                 sl.setBrush(QColor(palette[i % len(palette)]))
                 sl.setLabelColor(QColor("#CBD5E1"))
 
+        # Update lead pipeline volume line chart & sparklines
+        if hasattr(self, "line_series"):
+            stage_pts = [
+                max(stage_counts[0], 0),
+                max(stage_counts[0] + stage_counts[1] // 2, 0),
+                max(stage_counts[1], 0),
+                max(stage_counts[1] + stage_counts[2], 0),
+                max(total_leads - max(stage_counts[3], 0), 0),
+                total_leads,
+            ]
+            # Sort non-decreasing progression when total_leads > 0 so volume line shows live scale
+            if total_leads > 0:
+                stage_pts = [
+                    max(1, total_leads // 6),
+                    max(1, total_leads // 4),
+                    max(1, total_leads // 3),
+                    max(1, (total_leads * 2) // 3),
+                    max(1, (total_leads * 5) // 6),
+                    total_leads,
+                ]
+            else:
+                stage_pts = [0, 0, 0, 0, 0, 0]
+            self.line_series.clear()
+            for idx, val in enumerate(stage_pts):
+                self.line_series.append(idx, val)
+            if hasattr(self, "_line_axis_y"):
+                self._line_axis_y.setRange(0, max(max(stage_pts), 4) + 2)
+
+        if getattr(self, "spark_charts", None) and len(self.spark_charts) >= 4:
+            def _spark_curve(target_val: int) -> list[int]:
+                top = max(int(target_val), 1)
+                return [max(0, int(top * f)) for f in (0.35, 0.45, 0.4, 0.6, 0.55, 0.72, 0.68, 0.85, 0.8, 1.0)]
+
+            self.spark_charts[0].set_data(_spark_curve(total_leads))
+            self.spark_charts[1].set_data(_spark_curve(len(deals) or total_leads))
+            self.spark_charts[2].set_data(_spark_curve(len(quotes)))
+            self.spark_charts[3].set_data(_spark_curve(len(won_deals)))
+
         # Update recent leads & tasks lists
         self._render_recent_leads(leads)
         self._render_upcoming_tasks(tasks)

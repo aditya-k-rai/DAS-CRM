@@ -9,13 +9,15 @@ from typing import Optional
 # ─── Role Definitions ───────────────────────────────────────────────────────────
 
 class UserRole:
+    SUPER_ADMIN = "SUPER_ADMIN"
     ADMIN = "ADMIN"
     HR = "HR"
     MANAGER = "MANAGER"
     TEAM_LEADER = "TEAM_LEADER"
     SALES_EXEC = "SALES_EXEC"
+    UNASSIGNED = "UNASSIGNED"
 
-    ALL = [ADMIN, HR, MANAGER, TEAM_LEADER, SALES_EXEC]
+    ALL = [SUPER_ADMIN, ADMIN, HR, MANAGER, TEAM_LEADER, SALES_EXEC]
 
 
 # ─── Demo User Profiles ────────────────────────────────────────────────────────
@@ -87,8 +89,12 @@ ROLE_DASHBOARD_ROUTE = {
 def normalize_role(role_str: Optional[str]) -> str:
     """Normalize a role string to a canonical UserRole value."""
     if not role_str:
-        return UserRole.ADMIN
+        return UserRole.SALES_EXEC
     r = str(role_str).strip().upper()
+    if r in ("SUPER_ADMIN", "SUPERADMIN"):
+        return UserRole.SUPER_ADMIN
+    if r in ("UNASSIGNED", "PENDING", "NONE"):
+        return UserRole.UNASSIGNED
     if r in ("ADMIN", "TENANT_ADMIN", "OWNER", "COMPANY_ADMIN"):
         return UserRole.ADMIN
     if r in ("HR", "HR_MANAGER", "HUMAN_RESOURCES", "HR_ADMIN", "HR_EXEC"):
@@ -100,7 +106,7 @@ def normalize_role(role_str: Optional[str]) -> str:
     if r in ("SALES_EXEC", "EMPLOYEE", "STAFF", "REP", "EXECUTIVE",
              "SALES_REP", "SALES", "USER", "VIEWER"):
         return UserRole.SALES_EXEC
-    return UserRole.ADMIN
+    return UserRole.SALES_EXEC
 
 
 def infer_role_from_email(email: str) -> Optional[str]:
@@ -174,28 +180,23 @@ class MenuItem:
     @property
     def min_role_level(self) -> int:
         """Role hierarchy level: higher = more privileged."""
-        levels = {
-            UserRole.SALES_EXEC:  1,
-            UserRole.TEAM_LEADER: 2,
-            UserRole.MANAGER:     3,
-            UserRole.HR:          3,
-            UserRole.ADMIN:       4,
-        }
-        return levels.get(self.min_role, 1)
+        return levels_map().get(self.min_role, 1)
 
     def is_visible_to(self, user_role: str) -> bool:
         """Is this menu item visible to a user with user_role?"""
-        user_level = levels_map().get(normalize_role(user_role), 1)
+        user_level = levels_map().get(normalize_role(user_role), 0)
         return user_level >= self.min_role_level
 
 
 def levels_map() -> dict:
     return {
+        UserRole.UNASSIGNED:  0,
         UserRole.SALES_EXEC:  1,
         UserRole.TEAM_LEADER: 2,
         UserRole.MANAGER:     3,
         UserRole.HR:          3,
         UserRole.ADMIN:       4,
+        UserRole.SUPER_ADMIN: 5,
     }
 
 
@@ -246,7 +247,9 @@ REPORTS_MIN_ROLE_LEVEL = 3   # MANAGER, HR, ADMIN, SUPER_ADMIN
 def can_access_view(user_role: str, view_id: str) -> bool:
     """Check if user role can access a specific view."""
     norm = normalize_role(user_role)
-    level = levels_map().get(norm, 1)
+    level = levels_map().get(norm, 0)
+    if level == 0:
+        return view_id in ("dashboard", "settings", "help")
 
     if view_id in ADMIN_ONLY_VIEWS:
         return level >= 4   # ADMIN only

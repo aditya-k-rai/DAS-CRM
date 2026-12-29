@@ -5,6 +5,12 @@ Role-based authentication, sidebar menus, and routing.
 """
 import sys
 from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except Exception:
+    pass
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout,
     QStackedWidget, QMessageBox, QLabel, QVBoxLayout,
@@ -144,6 +150,12 @@ class MainWindow(QMainWindow):
         # Route to default view for this role
         default_view = get_default_route(self._role_key)
         self._navigate_to(default_view)
+
+        sub_sum = user_info.get("subscriptionSummary") or {}
+        if sub_sum.get("isExpired"):
+            self.show_backend_toast("Plan / Key Expired — Read-only until renewed", 6000)
+        elif isinstance(sub_sum.get("trialDaysLeft"), int) and sub_sum.get("trialDaysLeft") <= 3:
+            self.show_backend_toast(f"Plan expires in {sub_sum.get('trialDaysLeft')} day(s)", 5000)
 
         self.show()
 

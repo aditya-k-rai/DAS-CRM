@@ -59,8 +59,11 @@ FALLBACK_TASKS = [
 
 class TaskDetailsModal(QDialog):
     """Modal showing detailed task information"""
-    def __init__(self, task: TaskItem, parent=None):
+    def __init__(self, task: TaskItem, parent=None, on_completed=None, api_client=None):
         super().__init__(parent)
+        self.task = task
+        self.on_completed = on_completed
+        self.api_client = api_client
         self.setWindowTitle(f"✓ Task Details - {task.title}")
         self.setGeometry(100, 100, 550, 500)
         self.setStyleSheet("""
@@ -142,7 +145,7 @@ class TaskDetailsModal(QDialog):
 
         btnComplete = QPushButton("✅ Mark Complete")
         btnComplete.setObjectName("complete")
-        btnComplete.clicked.connect(lambda: QMessageBox.information(self, "Complete", f"Marked {task.title} as complete."))
+        btnComplete.clicked.connect(self._mark_complete)
         actionLayout.addWidget(btnComplete)
 
         actionLayout.addStretch()
@@ -153,6 +156,15 @@ class TaskDetailsModal(QDialog):
         actionLayout.addWidget(btnClose)
 
         layout.addLayout(actionLayout)
+
+    def _mark_complete(self):
+        self.task.status = "COMPLETED"
+        if self.api_client and getattr(self.api_client, "is_live", False) and self.task.id:
+            self.api_client.complete_task_sync(self.task.id)
+        if callable(self.on_completed):
+            self.on_completed(self.task)
+        QMessageBox.information(self, "Complete", f"✅ Marked '{self.task.title}' as COMPLETED.")
+        self.accept()
 
     def _build_info_section(self, title: str, fields: list) -> QFrame:
         """Build an info section card"""
@@ -507,12 +519,22 @@ class TasksView(QWidget):
 
         if row < len(filtered):
             task = filtered[row]
-            dialog = TaskDetailsModal(task, self)
+            dialog = TaskDetailsModal(
+                task,
+                self,
+                on_completed=lambda _t: self._refresh_tasks_table(),
+                api_client=self.api_client,
+            )
             dialog.exec()
 
     def _open_task_details_for(self, task: TaskItem):
         """Open task details modal for specific task"""
-        dialog = TaskDetailsModal(task, self)
+        dialog = TaskDetailsModal(
+            task,
+            self,
+            on_completed=lambda _t: self._refresh_tasks_table(),
+            api_client=self.api_client,
+        )
         dialog.exec()
 
     def _on_tasks_loaded(self, backend_tasks: list):

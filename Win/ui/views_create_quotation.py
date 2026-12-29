@@ -2,14 +2,15 @@
 views_create_quotation.py — Create Quotation Dialog
 Full quotation builder with line items, GST, and PDF preview.
 """
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont, QColor
+from datetime import datetime, timedelta
+from PyQt6.QtCore import Qt, QTimer, QMarginsF
+from PyQt6.QtGui import QFont, QColor, QPdfWriter, QTextDocument, QPageLayout, QPageSize
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
                               QLabel, QLineEdit, QComboBox, QPushButton,
                               QDialogButtonBox, QTableWidget, QTableWidgetItem,
                               QHeaderView, QFrame, QTextEdit, QSpinBox,
                               QDoubleSpinBox, QMessageBox, QCheckBox,
-                              QTabWidget, QScrollArea, QWidget)
+                              QTabWidget, QScrollArea, QWidget, QFileDialog)
 
 
 class CreateQuotationDialog(QDialog):
@@ -108,18 +109,18 @@ class CreateQuotationDialog(QDialog):
         num_row = QHBoxLayout()
         num_row.addWidget(QLabel("Quotation #"))
         self.quote_num = QLineEdit()
-        self.quote_num.setText("Q-2026-001")
+        self.quote_num.setText(str(self.quotation_data.get("id") or f"Q-{datetime.now().strftime('%Y-%m%d-%H%M')}"))
         self.quote_num.setStyleSheet("background: #0D1117; color: #60A5FA; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
         self.quote_num.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
         num_row.addWidget(self.quote_num)
         num_row.addWidget(QLabel("Date"))
         self.date_input = QLineEdit()
-        self.date_input.setText("30 Aug 2026")
+        self.date_input.setText(str(self.quotation_data.get("date") or datetime.now().strftime("%Y-%m-%d")))
         self.date_input.setStyleSheet("background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
         num_row.addWidget(self.date_input)
         num_row.addWidget(QLabel("Valid Until"))
         self.valid_until = QLineEdit()
-        self.valid_until.setText("29 Sep 2026")
+        self.valid_until.setText(str(self.quotation_data.get("valid") or (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")))
         self.valid_until.setStyleSheet("background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
         num_row.addWidget(self.valid_until)
         layout.addLayout(num_row)
@@ -128,6 +129,7 @@ class CreateQuotationDialog(QDialog):
         party_row = QHBoxLayout()
         party_row.addWidget(QLabel("Bill To *"))
         self.party_input = QLineEdit()
+        self.party_input.setText(str(self.quotation_data.get("party") or ""))
         self.party_input.setPlaceholderText("Select party or type name...")
         self.party_input.setStyleSheet("background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
         party_row.addWidget(self.party_input)
@@ -142,6 +144,7 @@ class CreateQuotationDialog(QDialog):
         subj_row = QHBoxLayout()
         subj_row.addWidget(QLabel("Subject"))
         self.subject_input = QLineEdit()
+        self.subject_input.setText(str(self.quotation_data.get("subject") or ""))
         self.subject_input.setPlaceholderText("Quotation for CRM Enterprise License...")
         self.subject_input.setStyleSheet("background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
         subj_row.addWidget(self.subject_input)
@@ -153,6 +156,8 @@ class CreateQuotationDialog(QDialog):
         notes_lbl.setStyleSheet("color: #60A5FA;")
         layout.addWidget(notes_lbl)
         self.notes_input = QTextEdit()
+        if self.quotation_data.get("notes"):
+            self.notes_input.setPlainText(str(self.quotation_data.get("notes")))
         self.notes_input.setPlaceholderText("Payment terms, delivery schedule, warranty info...")
         self.notes_input.setStyleSheet("""
             QTextEdit { background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 8px; padding: 10px; }
@@ -218,8 +223,19 @@ class CreateQuotationDialog(QDialog):
         self.items_table.setColumnWidth(4, 80)
         self.items_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
 
-        # Sample items
-        sample_items = [
+        # Sample / prefilled items
+        prefilled = []
+        for it in self.line_items:
+            if isinstance(it, dict):
+                prefilled.append((
+                    str(it.get("product") or it.get("name") or ""),
+                    str(it.get("description") or ""),
+                    str(it.get("qty") or "1"),
+                    str(it.get("rate") or "0"),
+                    str(it.get("discount") or "0"),
+                    str(it.get("amount") or "0"),
+                ))
+        sample_items = prefilled or [
             ("CRM Enterprise License", "Annual subscription - Enterprise tier", "1", "150000", "0", "150000"),
             ("Call Automation Bot", "Monthly - Standard package", "1", "75000", "5", "71250"),
         ]
@@ -394,12 +410,87 @@ class CreateQuotationDialog(QDialog):
             cell.setFont(QFont("Segoe UI", 10))
             self.items_table.setItem(row, col, cell)
 
+    def get_quotation_data(self) -> dict:
+        items = []
+        subtotal = 0.0
+        for row in range(self.items_table.rowCount()):
+            prod = self.items_table.item(row, 0).text().strip() if self.items_table.item(row, 0) else ""
+            desc = self.items_table.item(row, 1).text().strip() if self.items_table.item(row, 1) else ""
+            qty_s = self.items_table.item(row, 2).text().strip() if self.items_table.item(row, 2) else "1"
+            rate_s = self.items_table.item(row, 3).text().strip() if self.items_table.item(row, 3) else "0"
+            disc_s = self.items_table.item(row, 4).text().strip() if self.items_table.item(row, 4) else "0"
+            amt_s = self.items_table.item(row, 5).text().strip() if self.items_table.item(row, 5) else ""
+            try:
+                qty = float(qty_s or 1)
+            except ValueError:
+                qty = 1.0
+            try:
+                rate = float(rate_s.replace(",", "") or 0)
+            except ValueError:
+                rate = 0.0
+            try:
+                disc = float(disc_s or 0)
+            except ValueError:
+                disc = 0.0
+            try:
+                amt = float(amt_s.replace(",", "")) if amt_s else qty * rate * (1 - disc / 100.0)
+            except ValueError:
+                amt = qty * rate * (1 - disc / 100.0)
+            if prod or amt > 0:
+                subtotal += amt
+                items.append({
+                    "product": prod or "Item",
+                    "description": desc,
+                    "qty": str(int(qty) if qty.is_integer() else qty),
+                    "rate": f"₹{int(rate):,}",
+                    "discount": str(disc),
+                    "amount": f"₹{int(amt):,}",
+                })
+        total_with_gst = round(subtotal * 1.18)
+        return {
+            "id": self.quote_num.text().strip() or f"Q-{datetime.now().strftime('%Y-%m%d-%H%M')}",
+            "party": self.party_input.text().strip() or "Client",
+            "subject": self.subject_input.text().strip() or "Quotation",
+            "date": self.date_input.text().strip(),
+            "valid": self.valid_until.text().strip(),
+            "amount": f"₹{total_with_gst:,}",
+            "numericTotal": total_with_gst,
+            "status": self.quotation_data.get("status") or "Draft",
+            "notes": self.notes_input.toPlainText().strip(),
+            "line_items": items,
+        }
+
     def _toolbar_action(self, action: str):
         if action == "draft":
-            QMessageBox.information(self, "Save Draft", "Quotation saved as draft!")
+            self.quotation_data["status"] = "Draft"
+            self.accept()
         elif action == "pdf":
-            QMessageBox.information(self, "Generate PDF", "PDF generation coming soon!")
+            q = self.get_quotation_data()
+            path, _ = QFileDialog.getSaveFileName(self, "Save Quotation PDF", f"{q['id']}.pdf", "PDF Files (*.pdf)")
+            if not path:
+                return
+            rows_html = "".join(
+                f"<tr><td>{i['product']}</td><td>{i['description']}</td><td>{i['qty']}</td><td>{i['rate']}</td><td>{i['amount']}</td></tr>"
+                for i in q.get("line_items", [])
+            )
+            html = (
+                f"<h2>DAS CRM — Quotation {q['id']}</h2>"
+                f"<p><b>Client:</b> {q['party']} | <b>Subject:</b> {q['subject']}</p>"
+                f"<p><b>Date:</b> {q['date']} | <b>Valid Until:</b> {q['valid']}</p>"
+                f"<table border='1' cellspacing='0' cellpadding='6' width='100%'>"
+                f"<tr><th>Product</th><th>Description</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>"
+                f"{rows_html}</table>"
+                f"<h3>Total (incl. GST 18%): {q['amount']}</h3>"
+            )
+            writer = QPdfWriter(path)
+            writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait, QMarginsF(14, 14, 14, 14)))
+            doc = QTextDocument()
+            doc.setHtml(html)
+            doc.print(writer)
+            QMessageBox.information(self, "PDF Saved", f"Quotation PDF exported to:\n{path}")
 
     def _create_quotation(self):
-        QMessageBox.information(self, "Success", "✅ Quotation created successfully!")
+        if not self.party_input.text().strip():
+            QMessageBox.warning(self, "Validation", "Please enter Party / Bill To name.")
+            return
         self.accept()

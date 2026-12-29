@@ -8,6 +8,7 @@ import threading
 
 class _AdminSignals(QObject):
     users_loaded = pyqtSignal(list)
+    user_created = pyqtSignal(bool, dict, str)
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QFrame, QPushButton, QScrollArea, QTableWidget,
@@ -26,6 +27,7 @@ class AdminView(QFrame):
         self.sync_engine = sync_engine
         self._signals = _AdminSignals()
         self._signals.users_loaded.connect(self._on_users_loaded)
+        self._signals.user_created.connect(self._on_user_created)
         self._setup_ui()
 
     def set_user(self, user_info: dict):
@@ -341,6 +343,36 @@ class AdminView(QFrame):
         layout.addStretch()
         return widget
 
+    def _append_user_row(self, name: str, email: str, role: str, status: str = "Active", last_act: str = "Just now"):
+        if not hasattr(self, "users_table"):
+            return
+        row = self.users_table.rowCount()
+        self.users_table.insertRow(row)
+        for col, val in enumerate((name, email, role, status, last_act)):
+            item = QTableWidgetItem(str(val))
+            item.setFont(QFont("Segoe UI", 10))
+            if col == 0:
+                item.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+                item.setForeground(QColor("#60A5FA"))
+            if col == 3:
+                item.setForeground(QColor("#22C55E" if status == "Active" else "#F59E0B"))
+            self.users_table.setItem(row, col, item)
+        edit_btn = QPushButton("✏️")
+        edit_btn.setFixedSize(28, 28)
+        edit_btn.setFont(QFont("Segoe UI", 9))
+        edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        edit_btn.setStyleSheet("""
+            QPushButton { background: transparent; color: #60A5FA; border: 1px solid #2A3A5C; border-radius: 4px; }
+            QPushButton:hover { background: #2A3A5C; }
+        """)
+        self.users_table.setCellWidget(row, 5, edit_btn)
+
+    def _on_user_created(self, ok: bool, payload: dict, msg: str):
+        if ok:
+            self.refresh()
+        elif msg:
+            QMessageBox.warning(self, "Cloud Sync Notice", f"Added locally, but cloud sync returned:\n{msg}")
+
     def _add_user(self):
         dlg = QDialog(self)
         dlg.setWindowTitle("Add User")
@@ -350,12 +382,14 @@ class AdminView(QFrame):
         layout.addWidget(QLabel("👥  Add New User"))
         layout.setSpacing(12)
         fields = [("Full Name", "name"), ("Email", "email")]
+        inputs = {}
         for label, key in fields:
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             le = QLineEdit()
             le.setStyleSheet("background: #0D1117; color: #E2E8F0; border: 1px solid #2A3A5C; border-radius: 6px; padding: 8px;")
             row.addWidget(le)
+            inputs[key] = le
             layout.addLayout(row)
         role_row = QHBoxLayout()
         role_row.addWidget(QLabel("Role:"))
@@ -366,7 +400,36 @@ class AdminView(QFrame):
         layout.addLayout(role_row)
         layout.addStretch()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(lambda: QMessageBox.information(self, "User Added", "User created successfully!"))
+
+        def _submit():
+            name = inputs["name"].text().strip()
+            email = inputs["email"].text().strip()
+            role = role_combo.currentText()
+            if not name or not email:
+                QMessageBox.warning(dlg, "Missing Fields", "Please enter both Full Name and Email.")
+                return
+            self._append_user_row(name, email, role, "Active", "Just now")
+            role_code = {
+                "Sales Rep": "SALES_EXEC",
+                "Team Lead": "TEAM_LEADER",
+                "Manager": "MANAGER",
+                "Admin": "ADMIN",
+                "HR Manager": "HR",
+            }.get(role, "SALES_EXEC")
+            if self.api_client and getattr(self.api_client, "is_live", False):
+                def _worker():
+                    res = self.api_client._sync_request("POST", "/users", json_data={
+                        "name": name,
+                        "email": email,
+                        "role": role_code,
+                    })
+                    self._signals.user_created.emit(bool(res.success), {"name": name, "email": email, "role": role}, str(res.error or ""))
+
+                threading.Thread(target=_worker, daemon=True).start()
+            QMessageBox.information(self, "User Added", f"User '{name}' ({role}) created successfully!")
+            dlg.accept()
+
+        buttons.accepted.connect(_submit)
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
         dlg.exec()

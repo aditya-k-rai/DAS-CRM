@@ -5,18 +5,88 @@ Uses httpx in synchronous mode so it can be called from Qt threads safely.
 """
 
 import os
+import json
+from pathlib import Path
 import httpx
 
-BACKEND_BASE = os.environ.get(
-    "DASCRM_API_BASE_URL",
-    "https://dascrm-backend.onrender.com/api/v1"
-).rstrip("/")
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except Exception:
+    pass
 
-# Ensure /api/v1 path is present
-if "/api" not in BACKEND_BASE:
-    BACKEND_BASE = BACKEND_BASE + "/api/v1"
+_SESSION_DIR = Path.home() / ".dascrm"
+_SERVER_CONFIG_FILE = _SESSION_DIR / "server_config.json"
 
-TIMEOUT = 60  # seconds — Render free tier may cold-start
+
+def _normalize_api_url(raw: str) -> str:
+    url = (raw or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if "/api" not in url:
+        url = f"{url}/api/v1"
+    return url
+
+
+def _load_saved_backend_base() -> str:
+    try:
+        if _SERVER_CONFIG_FILE.exists():
+            data = json.loads(_SERVER_CONFIG_FILE.read_text(encoding="utf-8"))
+            saved = _normalize_api_url(data.get("api_base", ""))
+            if saved:
+                return saved
+    except Exception:
+        pass
+    return ""
+
+
+def get_candidate_urls() -> list[str]:
+    candidates = []
+    env_url = _normalize_api_url(os.environ.get("DASCRM_API_BASE_URL", ""))
+    if env_url:
+        candidates.append(env_url)
+    saved = _load_saved_backend_base()
+    if saved:
+        candidates.append(saved)
+    candidates.extend([
+        "http://localhost:3001/api/v1",
+        "https://das-backend.onrender.com/api/v1",
+        "https://dascrm-backend.onrender.com/api/v1",
+    ])
+    return list(dict.fromkeys(c for c in candidates if c))
+
+
+BACKEND_BASE = get_candidate_urls()[0]
+TIMEOUT = 45  # seconds — Render free tier may cold-start
+
+
+def set_backend_base(raw_url: str, persist: bool = True) -> str:
+    global BACKEND_BASE
+    normalized = _normalize_api_url(raw_url)
+    if not normalized:
+        return BACKEND_BASE
+    BACKEND_BASE = normalized
+    os.environ["DASCRM_API_BASE_URL"] = normalized
+    if persist:
+        try:
+            _SESSION_DIR.mkdir(parents=True, exist_ok=True)
+            _SERVER_CONFIG_FILE.write_text(json.dumps({"api_base": normalized}), encoding="utf-8")
+        except Exception:
+            pass
+    return BACKEND_BASE
+
+
+def discover_working_backend(timeout: float = 4.0) -> str | None:
+    """Probe candidate backend URLs and activate the first healthy one."""
+    for base in get_candidate_urls():
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=True) as c:
+                r = c.get(f"{base}/auth/public-companies")
+                if r.status_code == 200:
+                    return set_backend_base(base, persist=True)
+        except Exception:
+            continue
+    return None
 
 
 def _client() -> httpx.Client:
@@ -38,19 +108,21 @@ def _extract_msg(body: dict, default: str = "Request failed") -> str:
 def fetch_public_companies() -> list[dict]:
     """
     GET /auth/public-companies
-    Returns a list of {id, name, slug, ...} for the company dropdown.
+    Tries active BACKEND_BASE and falls back across candidate URLs cleanly.
     """
-    try:
-        with _client() as c:
-            r = c.get(f"{BACKEND_BASE}/auth/public-companies")
-            r.raise_for_status()
-            data = r.json()
-            if isinstance(data, list):
-                return data
-            # Some versions wrap in {companies: [...]}
-            return data.get("companies", data.get("data", []))
-    except Exception:
-        return []
+    for base in get_candidate_urls():
+        try:
+            with httpx.Client(timeout=10, follow_redirects=True) as c:
+                r = c.get(f"{base}/auth/public-companies")
+                if r.status_code == 200:
+                    data = r.json()
+                    companies = data if isinstance(data, list) else data.get("companies", data.get("data", []))
+                    if isinstance(companies, list):
+                        set_backend_base(base, persist=True)
+                        return companies
+        except Exception:
+            continue
+    return []
 
 
 # ─── Workspace Login ─────────────────────────────────────────────────────────
@@ -121,6 +193,10 @@ def workspace_login(
                     or (body.get("user") or {}).get("organizationId", "")
                     or organization_id
                 ),
+                "subscriptionSummary": body.get("subscriptionSummary") or {},
+                "hasAssignedRole": body.get("hasAssignedRole", True),
+                "roleNotAssigned": body.get("roleNotAssigned", False),
+                "backendUrl": BACKEND_BASE,
             }
         else:
             msg = _extract_msg(body, f"Login failed (HTTP {r.status_code})")
@@ -274,10 +350,6 @@ def forgot_password_reset(email: str, otp: str, new_password: str) -> dict:
         return {"success": False, "message": "Cannot reach server. Check your internet connection."}
     except httpx.TimeoutException:
         return {"success": False, "message": "Server timed out. Try again in a moment."}
-    except Exception as exc:
-        return {"success": False, "message": str(exc)}
-    except httpx.ConnectError:
-        return {"success": False, "message": "Cannot reach server."}
     except Exception as exc:
         return {"success": False, "message": str(exc)}
 
