@@ -48,6 +48,27 @@ export function getCandidateBackendUrls(req?: Request): string[] {
   return Array.from(new Set(candidates));
 }
 
+export interface BackendAttemptInfo {
+  url: string;
+  status?: number;
+  reason: string;
+  isRenderNoServer?: boolean;
+}
+
+export function isRenderNoServerResponse(res: Response): boolean {
+  return res.status === 404 && (res.headers.get('x-render-routing') || '').toLowerCase() === 'no-server';
+}
+
+export function formatBackendAttempts(attempts: BackendAttemptInfo[]): string {
+  if (!attempts.length) return 'No backend URLs configured';
+  const details = attempts.map((a) => `${a.url} -> ${a.reason}`).join('; ');
+  const allDead = attempts.every((a) => a.isRenderNoServer);
+  const hint = allDead
+    ? 'Configured cloud backend hosts returned Render 404 (no-server). Enter your active backend URL in Gateway Settings or set BACKEND_API_URL in Vercel.'
+    : 'Could not complete request on live backend. Verify your Backend Gateway URL and ensure the latest backend is deployed & running.';
+  return `${hint} [${details}]`;
+}
+
 export function formatBackendFetchError(err: any, attemptedUrls: string[]): string {
   const causeCode = err?.cause?.code || err?.code || '';
   const baseMsg = err?.name === 'AbortError'

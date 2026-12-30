@@ -1777,9 +1777,16 @@ export class AuthService {
       include: { subscription: true },
     });
 
-    if (!org && body.name) {
+    const lookupName = body.name || body.companyName;
+    const cleanRegKey = body.registrationKey ? String(body.registrationKey).trim().toUpperCase() : '';
+    if (!org && (lookupName || cleanRegKey)) {
       org = await this.prisma.organization.findFirst({
-        where: { name: { equals: body.name.trim(), mode: 'insensitive' } },
+        where: {
+          OR: [
+            ...(lookupName ? [{ name: { equals: String(lookupName).trim(), mode: 'insensitive' as const } }] : []),
+            ...(cleanRegKey ? [{ registrationKeyId: cleanRegKey }] : []),
+          ],
+        },
         include: { subscription: true },
       });
     }
@@ -1919,6 +1926,15 @@ export class AuthService {
       success: true,
       message: `Company details for ${updatedOrg.name} updated successfully in database.`,
       companyId: targetOrgId,
+      ...(parsedExpiry
+        ? {
+            expiryDate: parsedExpiry.toISOString().split('T')[0],
+            isExpired: !expiryStillActive,
+            isActive: nextOrgActive,
+            trialDaysLeft: diffDays,
+            validityDays: diffDays,
+          }
+        : {}),
     };
   }
 

@@ -2243,39 +2243,75 @@ export function SuperAdminDashboard() {
     };
 
     const isBrowserHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-    const canCallDirect = Boolean(apiBase && !(isBrowserHttps && /^http:\/\/localhost/i.test(apiBase)));
-    const endpoints = [
-      `/api/super-admin/companies/${extendingCompany.id}/expiry`,
-      ...(canCallDirect ? [`${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`] : []),
+    const hasConfiguredGateway = Boolean(
+      (customBackendUrl && /^https?:\/\//i.test(customBackendUrl.trim())) ||
+      (typeof window !== 'undefined' && localStorage.getItem('das_crm_superadmin_api_url')) ||
+      (process.env.NEXT_PUBLIC_API_URL && !/localhost|127\.0\.0\.1/i.test(process.env.NEXT_PUBLIC_API_URL)),
+    );
+    const canCallDirect = Boolean(
+      apiBase &&
+      (hasConfiguredGateway || !isBrowserHttps) &&
+      !(isBrowserHttps && /^http:\/\/localhost/i.test(apiBase)),
+    );
+
+    const endpoints: Array<{ url: string; method: 'PATCH' | 'PUT'; body: any }> = [
+      { url: `/api/super-admin/companies/${extendingCompany.id}/expiry`, method: 'PATCH', body: payload },
+      ...(canCallDirect
+        ? [
+            { url: `${apiBase}/auth/super-admin/companies/${extendingCompany.id}/expiry`, method: 'PATCH' as const, body: payload },
+            {
+              url: `${apiBase}/auth/super-admin/companies/${extendingCompany.id}`,
+              method: 'PATCH' as const,
+              body: {
+                expiryDate: cleanDate,
+                name: extendingCompany.name,
+                companyName: extendingCompany.name,
+                registrationKey: extendingCompany.registrationKey,
+                isActive: isStillActive,
+              },
+            },
+            ...(extendingCompany.registrationKey && extendingCompany.registrationKey !== 'N/A'
+              ? [{
+                  url: `${apiBase}/auth/super-admin/keys/company/${encodeURIComponent(extendingCompany.registrationKey)}/expiry`,
+                  method: 'PATCH' as const,
+                  body: { expiryDate: cleanDate },
+                }]
+              : []),
+          ]
+        : []),
     ];
 
     let backendResponseData: any = null;
+    let proxyErrorMessage = '';
     let lastErrorMessage = '';
 
-    for (const url of endpoints) {
+    for (let idx = 0; idx < endpoints.length; idx++) {
+      const target = endpoints[idx];
       try {
-        const res = await fetch(url, {
-          method: 'PATCH',
+        const res = await fetch(target.url, {
+          method: target.method,
           headers,
-          body: JSON.stringify(payload),
+          body: JSON.stringify(target.body),
         });
         const data = await res.json().catch(() => null);
         if (res.ok && data && data.persistedToDb !== false) {
           backendResponseData = data;
           break;
         }
-        if (data?.error || data?.message) {
-          lastErrorMessage = data.error || data.message;
-        }
+        const errText = data?.error || data?.message || `HTTP ${res.status}`;
+        if (idx === 0) proxyErrorMessage = errText;
+        lastErrorMessage = errText;
       } catch (err: any) {
-        lastErrorMessage = err?.message || 'Network error reaching backend';
+        const msg = err?.message || 'Network error reaching backend';
+        if (idx === 0) proxyErrorMessage = msg;
+        lastErrorMessage = msg;
       }
     }
 
     if (!backendResponseData) {
       setExtendSaving(false);
       setExtendErrorMsg(
-        lastErrorMessage || 'Could not persist extension to backend database. Please check backend connection and try again.'
+        proxyErrorMessage || lastErrorMessage || 'Could not persist extension to backend database. Please check backend connection and try again.'
       );
       return;
     }
@@ -5424,6 +5460,26 @@ export function SuperAdminDashboard() {
               </div>
             </div>
 
+            {backendSyncStatus === 'OFFLINE' && (
+              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-xs flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-bold flex items-center gap-1.5">
+                  <AlertCircle size={14} className="shrink-0" />
+                  Live backend is currently disconnected — extending requires an active backend server URL.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtendModalOpen(false);
+                    setGatewayUrlDraft(customBackendUrl || getActiveApiBase());
+                    setShowGatewayConfig(true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 font-extrabold text-[11px] border border-amber-500/40 cursor-pointer"
+                >
+                  Set Backend URL
+                </button>
+              </div>
+            )}
+
             {/* Current Status Card */}
             <div className="p-4 rounded-2xl bg-muted/40 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -5598,8 +5654,24 @@ export function SuperAdminDashboard() {
 
             {/* Error & Success message banners */}
             {extendErrorMsg && (
-              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
-                <AlertCircle size={16} /> {extendErrorMsg}
+              <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-700 dark:text-rose-300 text-xs font-bold flex flex-col gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle size={16} className="shrink-0 mt-0.5" />
+                  <span className="break-all">{extendErrorMsg}</span>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExtendModalOpen(false);
+                      setGatewayUrlDraft(customBackendUrl || getActiveApiBase());
+                      setShowGatewayConfig(true);
+                    }}
+                    className="px-3 py-1 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/35 text-cyan-700 dark:text-cyan-200 border border-cyan-500/40 font-extrabold text-[11px] cursor-pointer"
+                  >
+                    Configure Live Backend URL
+                  </button>
+                </div>
               </div>
             )}
             {extendSuccessMsg && (

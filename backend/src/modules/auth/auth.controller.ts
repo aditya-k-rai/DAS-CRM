@@ -457,6 +457,8 @@ export class AuthController {
   }
 
   @Patch('super-admin/companies/:id/expiry')
+  @Put('super-admin/companies/:id/expiry')
+  @Post('super-admin/companies/:id/expiry')
   @ApiOperation({ summary: '[Super Admin] Update custom subscription expiry date for a company' })
   updateCompanyExpiry(
     @Param('id') id: string,
@@ -562,6 +564,8 @@ export class AuthController {
   }
 
   @Patch('super-admin/keys/company/:keyId/expiry')
+  @Put('super-admin/keys/company/:keyId/expiry')
+  @Post('super-admin/keys/company/:keyId/expiry')
   @ApiOperation({ summary: '[Super Admin] Extend expiry date of a company registration key' })
   async extendCompanyKeyExpiry(
     @Param('keyId') keyId: string,

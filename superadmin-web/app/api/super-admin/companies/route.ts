@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
-import { formatBackendFetchError, getCandidateBackendUrls } from '@/lib/backendUrl';
+import {
+  BackendAttemptInfo,
+  formatBackendAttempts,
+  getCandidateBackendUrls,
+  isRenderNoServerResponse,
+} from '@/lib/backendUrl';
+
+export const maxDuration = 60;
 
 export async function GET(req: Request) {
   const candidates = getCandidateBackendUrls(req);
@@ -7,14 +14,13 @@ export async function GET(req: Request) {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (authHeader) headers['Authorization'] = authHeader;
 
-  let lastErr: any = null;
+  const attempts: BackendAttemptInfo[] = [];
   let lastHttpStatus = 0;
-  let lastHttpMsg = '';
 
   for (const backendUrl of candidates) {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
 
       const res = await fetch(`${backendUrl}/auth/super-admin/companies`, {
         headers,
@@ -43,25 +49,39 @@ export async function GET(req: Request) {
         }
       }
 
+      if (isRenderNoServerResponse(res)) {
+        attempts.push({
+          url: backendUrl,
+          status: 404,
+          reason: 'HTTP 404 (Render service not found / inactive)',
+          isRenderNoServer: true,
+        });
+        continue;
+      }
+
       lastHttpStatus = res.status;
       const errBody = await res.json().catch(() => ({}));
-      lastHttpMsg = errBody?.message || errBody?.error || `HTTP ${res.status}`;
+      const msg = errBody?.message || errBody?.error || `HTTP ${res.status}`;
       if (res.status !== 404 && res.status < 500) {
         return NextResponse.json(
-          { error: lastHttpMsg, code: 'BACKEND_ERROR' },
+          { error: msg, code: 'BACKEND_ERROR' },
           { status: res.status },
         );
       }
+      attempts.push({ url: backendUrl, status: res.status, reason: msg });
     } catch (err: any) {
-      lastErr = err;
+      const causeCode = err?.cause?.code || err?.code || '';
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Timed out waiting for backend response'
+          : `${err?.message || 'Network error'}${causeCode ? ` (${causeCode})` : ''}`;
+      attempts.push({ url: backendUrl, reason: msg });
     }
   }
 
   return NextResponse.json(
     {
-      error: lastHttpMsg
-        ? `Backend returned error (${lastHttpMsg})`
-        : formatBackendFetchError(lastErr, candidates),
+      error: formatBackendAttempts(attempts),
       code: 'BACKEND_UNREACHABLE',
     },
     { status: lastHttpStatus >= 400 && lastHttpStatus < 500 ? lastHttpStatus : 503 },
